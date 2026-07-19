@@ -8,5 +8,5 @@
     "outDir": "dist",
     "skipLibCheck": true
   },
-  "include": ["server.ts", "client.ts"]
+  "include": ["server.ts", "client.ts", "payment-policy.ts", "tests/**/*.ts"]
 }

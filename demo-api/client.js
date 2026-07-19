@@ -1,6 +1,46 @@
-  const PRIVATE_KEY = "0x053317dbc976dea9c15400a6ba23b7c73b752f5213ead2a95af6f43535ebbe20";
   const USDG = "0xdDC7e17D6c06F8c5126b65fc9164481D87e6edE4";
-  const CHAIN = { chainId: 46630, name: "Robinhood Testnet", rpcUrl: "https://rpc.testnet.chain.robinhood.com" };
+  const CHAIN = {
+    chainId: 46630,
+    chainIdHex: "0xb626",
+    name: "Robinhood Chain Testnet",
+    rpcUrl: "https://rpc.testnet.chain.robinhood.com",
+    explorerUrl: "https://explorer.testnet.chain.robinhood.com",
+  };
+
+  async function getBrowserSigner() {
+    const ethereum = window.ethereum;
+    if (!ethereum || typeof ethereum.request !== "function") {
+      throw new Error("Install or open an EVM browser wallet to continue");
+    }
+    await ethereum.request({ method: "eth_requestAccounts" });
+    const currentChain = await ethereum.request({ method: "eth_chainId" });
+    if (String(currentChain).toLowerCase() !== CHAIN.chainIdHex) {
+      try {
+        await ethereum.request({
+          method: "wallet_switchEthereumChain",
+          params: [{ chainId: CHAIN.chainIdHex }],
+        });
+      } catch (error) {
+        if (error && error.code === 4902) {
+          await ethereum.request({
+            method: "wallet_addEthereumChain",
+            params: [{
+              chainId: CHAIN.chainIdHex,
+              chainName: CHAIN.name,
+              nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+              rpcUrls: [CHAIN.rpcUrl],
+              blockExplorerUrls: [CHAIN.explorerUrl],
+            }],
+          });
+        } else {
+          throw error;
+        }
+      }
+    }
+    const provider = new ethers.BrowserProvider(ethereum);
+    const signer = await provider.getSigner();
+    return { signer, address: await signer.getAddress() };
+  }
   function log(msg, cls) {
     const t = new Date().toTimeString().slice(0,8);
     const el = document.getElementById("term");
@@ -50,8 +90,7 @@
       // Step 2: EIP-3009 sign — domain derived from requirements.extra per SDK spec
       setStep(2, "active");
       log("Signing EIP-3009 TransferWithAuthorization...", "");
-      const provider = new ethers.JsonRpcProvider(CHAIN.rpcUrl);
-      const wallet = new ethers.Wallet(PRIVATE_KEY, provider);
+      const { signer, address } = await getBrowserSigner();
       const amount = BigInt(requirements.amount);
       const nonce = ethers.hexlify(ethers.randomBytes(32));
       const now = Math.floor(Date.now() / 1000);
@@ -73,14 +112,14 @@
       };
       const validBefore = now + Math.min(requirements.maxTimeoutSeconds || 3600, 3600);
       const authorization = {
-        from: wallet.address,
+        from: address,
         to: requirements.payTo,
         value: amount.toString(),
         validAfter: "0",
         validBefore: String(validBefore),
         nonce,
       };
-      const sig = await wallet.signTypedData(domain, types, {
+      const sig = await signer.signTypedData(domain, types, {
         from: authorization.from,
         to: authorization.to,
         value: amount,
@@ -127,7 +166,7 @@
         document.getElementById("r-tx").textContent = txHash.slice(0,10) + "..." + txHash.slice(-8);
         const txLink = document.getElementById("r-tx-link");
         txLink.href = "https://explorer.testnet.chain.robinhood.com/tx/" + txHash;
-        document.getElementById("r-from").textContent = wallet.address.slice(0,10) + "..." + wallet.address.slice(-6);
+        document.getElementById("r-from").textContent = address.slice(0,10) + "..." + address.slice(-6);
         document.getElementById("r-to").textContent = requirements.payTo.slice(0,6) + "..." + requirements.payTo.slice(-4);
         document.getElementById("r-amt").textContent = data.paid || "0.5 USDG";
         document.getElementById("r-net").textContent = "RH Testnet (46630)";

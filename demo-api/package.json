@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch server.ts",
-    "client": "tsx client.ts"
+    "client": "tsx client.ts",
+    "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "express": "^4.21.0",

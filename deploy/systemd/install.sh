@@ -54,4 +54,4 @@ echo "  1. Edit /etc/hoodgate/facilitator.secret.env — set FACILITATOR_PRIVATE
 echo "  2. Edit /etc/hoodgate/facilitator.env — set CORS_ORIGINS, ALERT_WEBHOOK_URL, thresholds"
 echo "  3. systemctl enable --now hoodgate-facilitator hoodgate-demo-api"
 echo "  4. journalctl -u hoodgate-facilitator -f    # tail logs"
-echo "  5. curl -s http://127.0.0.1:3001/health | jq"
+echo "  5. curl -s http://127.0.0.1:3011/health | jq"

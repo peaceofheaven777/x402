@@ -36,7 +36,7 @@ nginx with Let's Encrypt TLS. Multi-node deployment notes at the end.
                      │  - HSTS, rate-limit floor        │
                      │  - X-Forwarded-For hop           │
                      └────────┬────────────────┬────────┘
-                              │127.0.0.1:3001  │127.0.0.1:3005
+                              │127.0.0.1:3011  │127.0.0.1:3005
               ┌───────────────▼───────┐   ┌────▼───────────────────┐
               │ hoodgate-facilitator  │   │ hoodgate-demo-api      │
               │ (systemd, node)       │   │ (systemd, node)        │
@@ -46,7 +46,7 @@ nginx with Let's Encrypt TLS. Multi-node deployment notes at the end.
                           │ HTTPS RPC              │ HTTP internal
                           │                        │
               ┌───────────▼──────────┐   ┌─────────▼──────────────┐
-              │  Robinhood Chain RPC │   │  facilitator :3001     │
+              │  Robinhood Chain RPC │   │  facilitator :3011     │
               │  (testnet or main)   │   │  for verify+settle     │
               └──────────────────────┘   └────────────────────────┘
 ```
@@ -117,7 +117,7 @@ run `certbot`, reload.
 
 ```bash
 # Local (bypassing nginx)
-curl -s http://127.0.0.1:3001/health | jq
+curl -s http://127.0.0.1:3011/health | jq
 curl -s http://127.0.0.1:3005/ | head -5
 
 # Public (through nginx)
@@ -202,7 +202,7 @@ retry from the client after a restart-blip resolves cleanly. See §7.
 ### Endpoints
 - **`/health`** — 200 = ok, 503 = degraded. Point your uptime pinger here.
 - **`/metrics`** — Prometheus text exposition. Firewalled to RFC1918 by
-  default (see nginx config). Scrape from `127.0.0.1:3001` if the agent
+  default (see nginx config). Scrape from `127.0.0.1:3011` if the agent
   runs on the same host.
 
 ### What to graph
@@ -230,10 +230,10 @@ either direction. Edge-triggered — one fire per crossing, not per poll.
 **Fix:**
 ```bash
 # Confirm balance
-curl -s http://127.0.0.1:3001/health | jq .gasBalanceWei
+curl -s http://127.0.0.1:3011/health | jq .gasBalanceWei
 
 # Top up (from a funding wallet):
-cast send $(jq -r .address < <(curl -s http://127.0.0.1:3001/health)) \
+cast send $(jq -r .address < <(curl -s http://127.0.0.1:3011/health)) \
     --value 0.01ether --private-key $FUNDING_KEY --rpc-url $RH_RPC_URL
 ```
 
@@ -280,7 +280,7 @@ faster than top-ups.
 runway, or automate top-ups from a treasury wallet.
 
 ### 6.6 nginx 502 Bad Gateway
-**Symptom:** Public curl returns 502; local curl to `:3001` works.
+**Symptom:** Public curl returns 502; local curl to `:3011` works.
 **Cause:** Almost always the app process died between health polls.
 ```bash
 systemctl status hoodgate-facilitator
@@ -317,8 +317,8 @@ mv /opt/hoodgate/rh-facilitator/dist/index.cjs.new /opt/hoodgate/rh-facilitator/
 systemctl restart hoodgate-facilitator
 
 # Verify
-curl -s http://127.0.0.1:3001/health | jq
-curl -s http://127.0.0.1:3001/metrics | grep facilitator_up
+curl -s http://127.0.0.1:3011/health | jq
+curl -s http://127.0.0.1:3011/metrics | grep facilitator_up
 ```
 
 **Rollback:** keep the previous `dist/index.cjs` around as `index.cjs.prev`;
@@ -345,7 +345,7 @@ $EDITOR /etc/hoodgate/facilitator.secret.env   # replace FACILITATOR_PRIVATE_KEY
 systemctl restart hoodgate-facilitator
 
 # 5. Verify new signer is live
-curl -s http://127.0.0.1:3001/health | jq .address
+curl -s http://127.0.0.1:3011/health | jq .address
 
 # 6. Sweep any residue from the old key back to treasury
 cast send $TREASURY --value $(cast balance $OLD_ADDR) --private-key $OLD_KEY --rpc-url $RH_RPC_URL

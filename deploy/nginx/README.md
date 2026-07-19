@@ -8,7 +8,7 @@ bind to `127.0.0.1` only (see systemd units); nginx is the sole public entry.
 ```
 Internet
   │
-  ├── https://facilitator.hoodgate.example  →  127.0.0.1:3001 (facilitator)
+  ├── https://facilitator.hoodgate.example  →  127.0.0.1:3011 (facilitator)
   └── https://demo.hoodgate.example         →  127.0.0.1:3005 (demo-api)
 ```
 

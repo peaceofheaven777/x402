@@ -3,6 +3,8 @@ Description=Hoodgate x402 Facilitator (verify + settle for Robinhood Chain)
 Documentation=https://github.com/hoodgate/hoodgate
 After=network-online.target
 Wants=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=60
 
 [Service]
 Type=simple
@@ -24,8 +26,6 @@ Environment=NODE_ENV=production
 # configured) becomes the escalation path.
 Restart=always
 RestartSec=3s
-StartLimitBurst=5
-StartLimitIntervalSec=60
 
 # Graceful shutdown: the app handles SIGTERM and drains in-flight settles.
 # Give it up to 20s before SIGKILL.
@@ -52,9 +52,10 @@ RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
-MemoryDenyWriteExecute=true
+# V8 JIT maps executable pages at runtime; enabling this makes Node abort.
+MemoryDenyWriteExecute=false
 SystemCallArchitectures=native
-SystemCallFilter=@system-service
+SystemCallFilter=@system-service pkey_alloc pkey_free pkey_mprotect
 SystemCallFilter=~@privileged @resources
 # Facilitator needs network (RPC + alerts) but no filesystem writes.
 ReadWritePaths=

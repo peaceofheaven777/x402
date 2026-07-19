@@ -75,6 +75,7 @@ function percentile(sorted: number[], p: number): number {
 
 // ── Boot-time config validation (fail-fast, no silent bad defaults) ─────
 const PORT = parseInt(process.env.PORT || "3001");
+const HOST = process.env.HOST || "127.0.0.1";
 const RH_RPC = process.env.RH_RPC_URL || "https://rpc.testnet.chain.robinhood.com";
 const CHAIN_ID = parseInt(process.env.CHAIN_ID || "46630");
 
@@ -550,8 +551,8 @@ async function validateTokenContract(): Promise<void> {
   }
 }
 
-const server = app.listen(PORT, () => {
-  logger.info(`Robinhood x402 Facilitator running on :${PORT}`);
+const server = app.listen(PORT, HOST, () => {
+  logger.info(`Robinhood x402 Facilitator running on ${HOST}:${PORT}`);
   logger.info(`Chain: ${CHAIN_ID} | RPC: ${RH_RPC}`);
   logger.info(`Signer: ${account.address}`);
   logger.info(`Trust proxy hops: ${TRUST_PROXY_HOPS} | CORS origins: ${CORS_ALLOWLIST.length ? CORS_ALLOWLIST.join(", ") : "(none)"}`);

@@ -104,15 +104,17 @@ step "1/7 — install + build rh-facilitator"
     && npx tsc --noEmit \
     && npx esbuild src/index.ts \
         --bundle --platform=node --format=cjs --outfile=dist/index.cjs \
-        --external:dotenv --external:rate-limit-redis --external:ioredis )
+        --external:rate-limit-redis --external:ioredis )
 ok "rh-facilitator typechecked + built → dist/index.cjs"
 
 step "1/7 — install + build demo-api"
 ( cd "$DEMO_DIR" && npm ci --silent \
     && npx tsc --noEmit \
     && npx esbuild server.ts \
-        --bundle --platform=node --format=cjs --outfile=dist/server.cjs )
-ok "demo-api typechecked + built → dist/server.cjs"
+        --bundle --platform=node --format=cjs --outfile=dist/server.cjs \
+    && npm test \
+    && install -m 0644 client.js dist/client.js )
+ok "demo-api typechecked + tested + built → dist/server.cjs + dist/client.js"
 
 # ── 2. Unit tests ─────────────────────────────────────────────────────
 step "2/7 — unit tests (rh-facilitator)"
@@ -183,6 +185,12 @@ ok "/metrics exposes facilitator_up + facilitator_verify_total"
 step "6/7 — demo-api root page contains expected markup"
 curl -s -o "$LOG_DIR/root.html" "http://127.0.0.1:$DEMO_PORT/"
 grep -qi "<html" "$LOG_DIR/root.html" || { fail "root page is not HTML"; exit 1; }
+curl -s -o "$LOG_DIR/client.js" "http://127.0.0.1:$DEMO_PORT/client.js"
+grep -q 'ethers.BrowserProvider' "$LOG_DIR/client.js" || { fail "browser-wallet client.js was not deployed"; exit 1; }
+if grep -Eq '\b0x[0-9a-fA-F]{64}\b|PRIVATE_KEY|new[[:space:]]+ethers\.Wallet' "$LOG_DIR/client.js"; then
+  fail "client.js contains private-key material"
+  exit 1
+fi
 ok "demo-api served the inline HTML page"
 
 # ── 7. Optional on-chain E2E ───────────────────────────────────────────

@@ -3,8 +3,10 @@
  * Flow: client requests → 402 Payment Required → EIP-3009 sign → settle on-chain → 200 + real weather
  */
 import express from "express";
+import { enforceServerPaymentRequirements } from "./payment-policy.js";
 
 const PORT = parseInt(process.env.PORT || "3005");
+const HOST = process.env.HOST || "127.0.0.1";
 const FACILITATOR = process.env.FACILITATOR_URL || "http://localhost:3001";
 const PRICE_USD = "0.5";
 
@@ -122,8 +124,12 @@ app.post("/weather", async (req, res) => {
     return send402(res, { error: "malformed PAYMENT-SIGNATURE header" });
   }
 
-  // v2 payload carries the selected requirements in `accepted`; fall back to server's own.
-  const requirements = paymentPayload.accepted || paymentRequirements();
+  // Merchant policy is authoritative. Never trust payer-controlled `accepted`
+  // fields for amount, asset, payee, network, or resource.
+  const requirements = enforceServerPaymentRequirements(
+    paymentRequirements(),
+    paymentPayload.accepted,
+  );
 
   // Verify
   let v: any;
@@ -195,7 +201,14 @@ app.get("/", (_req, res) => {
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
-<title>hoodgate · HTTP 402 Payment Rail — Robinhood Chain</title>
+<meta name="description" content="Run a real HTTP 402 payment flow on Robinhood Chain testnet: sign 0.5 MockUSDG, settle on-chain, and receive live weather data.">
+<meta name="theme-color" content="#070b12">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2300c805'/%3E%3Cpath d='M9 27s16-10 18-21c0 0-2-3-4-3s-4 3-7 8S8 24 7 26s1 3 2 1Z' fill='%23070b12'/%3E%3C/svg%3E'>
+<meta property="og:title" content="hoodgate · x402 testnet demo">
+<meta property="og:description" content="A working HTTP 402 payment flow with EIP-3009 and on-chain settlement.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://hoodgate.net/">
+<title>hoodgate · x402 testnet demo</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Archivo:wght@700;800;900&display=swap" rel="stylesheet">
@@ -211,8 +224,8 @@ app.get("/", (_req, res) => {
   --border:#1e2940; --border2:#2a3a55; --border3:#364a6a;
   --gray-50:rgba(255,255,255,.04); --gray-100:rgba(255,255,255,.08);
   --gray-200:rgba(255,255,255,.12); --gray-300:rgba(255,255,255,.20);
-  --gray-400:rgba(255,255,255,.35); --gray-500:rgba(255,255,255,.50);
-  --gray-600:rgba(255,255,255,.65); --gray-700:rgba(255,255,255,.80);
+  --gray-400:rgba(255,255,255,.48); --gray-500:rgba(255,255,255,.62);
+  --gray-600:rgba(255,255,255,.74); --gray-700:rgba(255,255,255,.84);
   --gray-800:rgba(255,255,255,.90); --gray-900:#fff;
   --green-50:rgba(0,200,5,.06); --green-100:rgba(0,200,5,.10);
   --green-200:rgba(0,200,5,.18); --green-300:rgba(0,200,5,.30);
@@ -234,29 +247,17 @@ app.get("/", (_req, res) => {
 }
 html{scroll-behavior:smooth}
 body{font-family:'Inter',system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--gray-500);min-height:100vh;overflow-x:hidden;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
-body::before{content:'';position:fixed;top:-150px;left:-150px;width:700px;height:700px;background:radial-gradient(circle,rgba(0,200,5,.35) 0%,rgba(0,200,5,.12) 40%,transparent 70%);filter:blur(60px);pointer-events:none;z-index:0;animation:orbFloat1 20s ease-in-out infinite}
-body::after{content:'';position:fixed;bottom:-250px;right:-250px;width:900px;height:900px;background:radial-gradient(circle,rgba(0,200,5,.28) 0%,rgba(0,200,5,.1) 40%,transparent 70%);filter:blur(70px);pointer-events:none;z-index:0;animation:orbFloat2 25s ease-in-out infinite}
+body::before{content:'';position:fixed;top:-150px;left:-150px;width:700px;height:700px;background:radial-gradient(circle,rgba(0,200,5,.16) 0%,rgba(0,200,5,.06) 40%,transparent 70%);filter:blur(60px);pointer-events:none;z-index:0;animation:orbFloat1 20s ease-in-out infinite}
+body::after{content:'';position:fixed;bottom:-250px;right:-250px;width:900px;height:900px;background:radial-gradient(circle,rgba(0,200,5,.12) 0%,rgba(0,200,5,.04) 40%,transparent 70%);filter:blur(70px);pointer-events:none;z-index:0;animation:orbFloat2 25s ease-in-out infinite}
 @keyframes orbFloat1{0%,100%{transform:translate(0,0) scale(1)}50%{transform:translate(200px,100px) scale(1.2)}}
 @keyframes orbFloat2{0%,100%{transform:translate(0,0) scale(1)}50%{transform:translate(-150px,-200px) scale(1.1)}}
 .grid-bg{position:fixed;top:0;left:0;width:100%;height:100%;background-image:linear-gradient(rgba(0,200,5,0.03) 1px,transparent 1px),linear-gradient(90deg,rgba(0,200,5,0.03) 1px,transparent 1px),url("data:image/svg+xml,%3Csvg width='60' height='60' viewBox='0 0 60 60' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' fill-rule='evenodd'%3E%3Cg fill='%2300C805' fill-opacity='0.015'%3E%3Cpath d='M36 34v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zm0-30V0h-2v4h-4v2h4v4h2V6h4V4h-4zM6 34v-4H4v4H0v2h4v4h2v-4h4v-2H6zM6 4V0H4v4H0v2h4v4h2V6h4V4H6z'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E");background-size:60px 60px,60px 60px,60px 60px;pointer-events:none;z-index:0;mask-image:radial-gradient(ellipse at center,black 20%,transparent 80%)}
 
 /* ── Top bar ── */
-.topbar{background:rgba(0,0,0,.8);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);color:var(--gray-400);font-size:.62rem;font-weight:500;letter-spacing:1px;padding:5px 24px;text-align:center;position:relative;z-index:20}
+.topbar{background:rgba(0,0,0,.8);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);color:var(--gray-500);font-size:.66rem;font-weight:500;letter-spacing:.8px;padding:9px 24px;text-align:center;position:relative;z-index:20}
 .topbar strong{color:var(--green-500)}
-
-/* ── Live ticker marquee ── */
-.ticker{background:rgba(0,0,0,.6);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);overflow:hidden;position:relative;z-index:18;height:36px;display:flex;align-items:center}
-.ticker::before,.ticker::after{content:'';position:absolute;top:0;width:80px;height:100%;z-index:2;pointer-events:none}
-.ticker::before{left:0;background:linear-gradient(90deg,var(--bg),transparent)}
-.ticker::after{right:0;background:linear-gradient(270deg,var(--bg),transparent)}
-.ticker .track{display:flex;gap:0;white-space:nowrap;animation:tickerScroll 40s linear infinite;will-change:transform}
-.ticker:hover .track{animation-play-state:paused}
-.ticker .item{display:inline-flex;align-items:center;gap:8px;padding:0 24px;font-size:.66rem;font-family:'JetBrains Mono',monospace;color:var(--gray-500);border-right:1px solid var(--border)}
-.ticker .item .dot{width:6px;height:6px;border-radius:50%;background:var(--green-500);box-shadow:0 0 6px var(--green-500);flex-shrink:0}
-.ticker .item .buy{color:var(--green-500);font-weight:600}
-.ticker .item .amt{color:var(--gray-700);font-weight:600}
-.ticker .item .addr{color:var(--gray-400)}
-@keyframes tickerScroll{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+.topbar a{color:var(--green-500);text-decoration:none;margin-left:8px}
+.topbar a:hover{text-decoration:underline}
 
 /* ── Live badge ── */
 .live-badge{display:inline-flex;align-items:center;gap:7px;background:var(--green-50);border:1px solid var(--green-200);border-radius:var(--radius-pill);padding:5px 14px;font-size:.62rem;font-weight:600;color:var(--green-500);text-transform:uppercase;letter-spacing:1.5px;font-family:'JetBrains Mono',monospace}
@@ -287,7 +288,7 @@ body::after{content:'';position:fixed;bottom:-250px;right:-250px;width:900px;hei
 .feature-card:hover::after{transform:translateX(100%)}
 .feature-card .fc-icon{width:48px;height:48px;border-radius:12px;background:var(--green-50);border:1px solid var(--green-200);display:flex;align-items:center;justify-content:center;margin-bottom:18px;color:var(--green-500);position:relative;z-index:1}
 .feature-card .fc-icon svg{width:24px;height:24px;fill:currentColor}
-.feature-card h3{font-size:1rem;font-weight:700;color:var(--gray-800);margin-bottom:8px;position:relative;z-index:1}
+.feature-card h2{font-size:1rem;font-weight:700;color:var(--gray-800);margin-bottom:8px;position:relative;z-index:1}
 .feature-card p{font-size:.78rem;color:var(--gray-500);line-height:1.7;position:relative;z-index:1}
 
 /* ── Roadmap ── */
@@ -348,6 +349,7 @@ main{max-width:1060px;margin:0 auto;padding:48px 28px;position:relative;z-index:
 .hero .hero-ctas .pill:not(.outline):hover{box-shadow:0 0 32px rgba(0,200,5,.35);transform:translateY(-1px)}
 .hero .hero-ctas .pill.outline{background:transparent;border:1.5px solid var(--border2);color:var(--gray-600)}
 .hero .hero-ctas .pill.outline:hover{border-color:var(--gray-500);color:var(--gray-800);background:rgba(255,255,255,.03)}
+.hero .testnet-note{margin-top:18px;color:var(--gray-400);font-size:.72rem;line-height:1.6;max-width:680px}
 
 /* ── Metadata separator bar (RobinFlow style) ── */
 .meta-bar{display:flex;align-items:center;flex-wrap:wrap;gap:14px;margin-top:32px;padding-top:24px;border-top:1px solid var(--border);font-family:'JetBrains Mono',monospace;font-size:.62rem;font-weight:600;text-transform:uppercase;letter-spacing:.16em;color:var(--gray-500)}
@@ -364,9 +366,7 @@ main{max-width:1060px;margin:0 auto;padding:48px 28px;position:relative;z-index:
 .metric:hover{border-color:var(--border2);transform:translateY(-2px);box-shadow:var(--shadow-lg)}
 .metric:hover::before{opacity:1}
 .metric .label{font-size:.6rem;font-weight:600;text-transform:uppercase;letter-spacing:1.8px;color:var(--gray-400);margin-bottom:10px}
-.metric .val{font-family:'JetBrains Mono',monospace;font-size:1.65rem;font-weight:700;color:var(--gray-800);display:inline-flex;align-items:baseline}
-.metric .val::after{content:'_';color:var(--green-500);margin-left:3px;animation:blinkCursor 1.1s steps(1) infinite}
-@keyframes blinkCursor{0%,50%{opacity:1}51%,100%{opacity:0}}
+.metric .val{font-family:'JetBrains Mono',monospace;font-size:1.4rem;font-weight:700;color:var(--gray-800);display:inline-flex;align-items:baseline}
 .metric .val.green{color:var(--green-500)}
 .metric .icon{width:32px;height:32px;border-radius:8px;background:var(--green-50);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;margin-bottom:12px;color:var(--green-500)}
 @media(max-width:768px){.metrics{grid-template-columns:repeat(2,1fr)}}
@@ -471,7 +471,7 @@ main{max-width:1060px;margin:0 auto;padding:48px 28px;position:relative;z-index:
 /* ── Log lines ── */
 .log-line{font-family:'JetBrains Mono',monospace;font-size:.72rem;color:var(--gray-400);line-height:2;overflow:hidden;animation:logIn .2s ease-out}
 @keyframes logIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
-.log-line .ts{color:var(--border2);margin-right:12px}
+.log-line .ts{color:var(--gray-500);margin-right:12px}
 .log-line .prompt{color:var(--green-500)}
 .log-line .err{color:var(--down)}
 .log-line .ok{color:var(--up)}
@@ -603,15 +603,15 @@ main{max-width:1060px;margin:0 auto;padding:48px 28px;position:relative;z-index:
 .trusted-by{text-align:center;margin-bottom:48px;padding:32px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border)}
 .trusted-by .label{font-size:.6rem;font-weight:600;text-transform:uppercase;letter-spacing:2.5px;color:var(--gray-400);margin-bottom:24px}
 .trusted-by .logos{display:flex;justify-content:center;gap:28px;flex-wrap:wrap;align-items:center}
-.trusted-by .logos .logo-item{height:28px;opacity:.35;transition:opacity .3s;filter:grayscale(1) brightness(2);cursor:default}
-.trusted-by .logos .logo-item:hover{opacity:.7}
+.trusted-by .logos .logo-item{height:28px;color:var(--gray-500)!important;opacity:1;transition:color .3s;cursor:default}
+.trusted-by .logos .logo-item:hover{color:var(--gray-700)!important}
 
 /* ── Pricing card ── */
 .pricing-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px;margin-bottom:40px}
 .pricing-card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:28px;text-align:center;transition:all .25s;position:relative;overflow:hidden}
 .pricing-card:hover{border-color:var(--border2);transform:translateY(-2px);box-shadow:var(--shadow-lg)}
 .pricing-card.featured{border-color:var(--green-500);background:linear-gradient(180deg,var(--green-50),transparent)}
-.pricing-card.featured::before{content:'MOST USED';position:absolute;top:12px;right:12px;background:var(--green-500);color:#000;font-size:.55rem;font-weight:700;padding:3px 10px;border-radius:var(--radius-pill);letter-spacing:1px}
+.pricing-card.featured::before{content:'ACTIVE DEMO';position:absolute;top:12px;right:12px;background:var(--green-500);color:#000;font-size:.55rem;font-weight:700;padding:3px 10px;border-radius:var(--radius-pill);letter-spacing:1px}
 .pricing-card .name{font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:2px;color:var(--gray-400);margin-bottom:8px}
 .pricing-card .price{font-family:'Playfair Display',Georgia,serif;font-size:2.2rem;font-weight:700;color:var(--gray-900);margin-bottom:4px}
 .pricing-card .price .unit{font-size:.9rem;color:var(--gray-400);font-weight:400}
@@ -626,6 +626,7 @@ main{max-width:1060px;margin:0 auto;padding:48px 28px;position:relative;z-index:
 .pricing-card .btn.outline:hover{border-color:var(--border2);color:var(--gray-800)}
 .pricing-card .btn.primary{background:var(--g1);color:#000;border:none;font-weight:700}
 .pricing-card .btn.primary:hover{box-shadow:0 0 24px rgba(0,200,5,.3);transform:translateY(-1px)}
+.pricing-row.single{grid-template-columns:minmax(0,520px);justify-content:center}
 @media(max-width:768px){.pricing-row{grid-template-columns:1fr}}
 
 /* ── Footer ── */
@@ -636,26 +637,61 @@ footer .col .brand{font-size:1rem;font-weight:800;color:var(--gray-700);margin-b
 footer .col .brand .icon{width:24px;height:24px;background:var(--g1);border-radius:6px;display:flex;align-items:center;justify-content:center}
 footer .col .brand .icon svg{width:14px;height:14px;fill:#000}
 footer .col .about{font-size:.7rem;color:var(--gray-400);line-height:1.7;max-width:260px}
-footer .col h4{font-size:.62rem;font-weight:600;text-transform:uppercase;letter-spacing:2px;color:var(--gray-400);margin-bottom:14px}
-footer .col a{display:block;font-size:.72rem;color:var(--gray-500);text-decoration:none;padding:4px 0;transition:color .2s}
+footer .col h2{font-size:.62rem;font-weight:600;text-transform:uppercase;letter-spacing:2px;color:var(--gray-400);margin-bottom:14px}
+footer .col a{display:block;min-height:28px;font-size:.72rem;line-height:20px;color:var(--gray-500);text-decoration:none;padding:4px 0;transition:color .2s}
 footer .col a:hover{color:var(--gray-700)}
 footer .bottom{max-width:1060px;margin:28px auto 0;padding-top:20px;border-top:1px solid var(--border);text-align:center;font-size:.62rem;color:var(--gray-400);letter-spacing:.5px}
 footer .bottom strong{color:var(--green-500)}
+
+/* ── Accessibility + responsive polish ── */
+.cc-copy{font:inherit}
+.faq-item .q{width:100%;border:0;background:transparent;text-align:left;font-family:inherit}
+:focus-visible{outline:2px solid var(--green-500);outline-offset:3px}
+@media(max-width:768px){
+  .topbar{padding:8px 18px;line-height:1.45;text-align:left}
+  .topbar a{display:inline-block;margin-left:0;margin-top:3px}
+  nav{padding:0 16px;height:52px}
+  nav .stats{display:none}
+  nav .logo{gap:9px}
+  nav .logo .sep,nav .logo .tagline{display:none}
+  main{padding:36px 18px}
+  .hero{padding-top:8px;margin-bottom:36px}
+  .hero h1{font-size:clamp(2.7rem,14vw,4rem)}
+  .hero .sub{font-size:.92rem}
+  .hero .testnet-note{color:var(--gray-500)}
+  .hero .hero-ctas{display:grid;grid-template-columns:1fr}
+  .hero .hero-ctas .pill{justify-content:center;width:100%}
+  .meta-bar{gap:10px}
+  .contract-chip{min-width:0;width:100%;flex-basis:100%;padding-left:13px}
+  .contract-chip .cc-addr{font-size:.62rem}
+  .controls-row{flex-direction:column;align-items:stretch}
+  .controls-row .btn{width:100%}
+  .gate-stage{height:200px}
+  footer{padding-left:18px;padding-right:18px}
+}
+@media(max-width:480px){
+  .metrics{grid-template-columns:1fr 1fr;gap:10px}
+  .metric{padding:18px 16px}
+  .metric .val{font-size:1.05rem}
+  .feature-card{padding:22px}
+  footer .inner{grid-template-columns:1fr}
+}
+@media(prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+}
 </style>
 </head>
 <body>
 
 <div class="grid-bg"></div>
 
-<!-- Top bar -->
-<div class="topbar"><strong>hoodgate</strong> · HTTP 402 Payment Rail on Robinhood Chain · <span style="color:var(--green-500)">● LIVE</span> on Robinhood Chain Testnet</div>
-
-<!-- Live ticker -->
-<div class="ticker"><div class="track" id="ticker-track"></div></div>
+<!-- Honest deployment status -->
+<div class="topbar"><strong>PUBLIC TESTNET DEMO</strong> · Real signatures and on-chain settlement · MockUSDG has no monetary value <a href="https://explorer.testnet.chain.robinhood.com" target="_blank" rel="noopener">Open explorer ↗</a></div>
 
 <!-- Nav -->
 <nav>
-  <div class="logo"><div class="icon"><svg viewBox="0 0 32 32" fill="none"><path d="M10 30C10 30 28 18 30 6C30 6 28 2 26 2C24 2 22 4 18 10C14 16 8 24 6 28C4 30 6 32 8 30C8 30 9 30 10 30Z" fill="currentColor"/><path d="M26 2L12 20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M14 14L20 8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M10 22L16 16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M18 6L22 10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></div>hoodgate <span class="sep">·</span> <span style="font-weight:500;color:var(--gray-400);font-size:.8rem">x402 for Robinhood Chain</span></div>
+  <a class="logo" href="/"><div class="icon"><svg viewBox="0 0 32 32" fill="none"><path d="M10 30C10 30 28 18 30 6C30 6 28 2 26 2C24 2 22 4 18 10C14 16 8 24 6 28C4 30 6 32 8 30C8 30 9 30 10 30Z" fill="currentColor"/><path d="M26 2L12 20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M14 14L20 8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M10 22L16 16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M18 6L22 10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></div>hoodgate <span class="sep">·</span> <span class="tagline" style="font-weight:500;color:var(--gray-400);font-size:.8rem">x402 testnet demo</span></a>
   <div class="stats">
     <div class="stat"><span class="live"></span><span class="label">Network</span><span class="val">RH Testnet</span></div>
     <div class="stat"><span class="label">Chain ID</span><span class="val">46630</span></div>
@@ -669,16 +705,17 @@ footer .bottom strong{color:var(--green-500)}
 
   <!-- Hero -->
   <div class="hero">
-    <div class="live-badge" style="margin-bottom:18px"><span class="pulse"></span>Live on Robinhood Chain</div>
+    <div class="live-badge" style="margin-bottom:18px"><span class="pulse"></span>Working testnet demo</div>
     <div class="eyebrow">HTTP 402 · EIP-3009 · EIP-712</div>
     <h1>Pay USDG.<br><span class="accent">Get data.</span></h1>
-    <p class="sub">hoodgate is a toll gate for the internet. Every request hits the gate — pay 0.5 USDG via EIP-3009, settle on-chain on Robinhood Chain, and the data flows. No API keys. No accounts. Just HTTP 402.</p>
+    <p class="sub">Run the complete x402 flow in your browser: request weather data, sign a 0.5 MockUSDG authorization, settle it on Robinhood Chain testnet, and receive the response. No API key or subscription.</p>
       <div class="hero-ctas">
-        <button class="btn pill" onclick="document.getElementById('city').focus()">Try It Now</button>
-        <a class="btn pill outline" href="#how-it-works">How It Works</a>
+        <a class="btn pill" href="#demo">Run the live demo</a>
+        <a class="btn pill outline" href="https://github.com/peaceofheaven777/x402" target="_blank" rel="noopener">View source ↗</a>
       </div>
+      <p class="testnet-note">You will be asked to connect a browser wallet and sign one EIP-3009 authorization. This demo never asks for or stores a private key.</p>
       <div class="meta-bar">
-        <span class="meta-item"><span class="dot"></span><span class="v">LIVE ON ROBINHOOD CHAIN</span></span>
+        <span class="meta-item"><span class="dot"></span><span class="v">ROBINHOOD TESTNET</span></span>
         <span class="sep">·</span>
         <span class="meta-item"><span class="k">CHAIN ID</span><span class="v">46630</span></span>
         <span class="sep">·</span>
@@ -693,48 +730,23 @@ footer .bottom strong{color:var(--green-500)}
   <!-- Contract bar -->
   <div class="contract-bar">
     <div class="contract-chip">
-      <span class="cc-label">USDG (Mainnet)</span>
-      <span class="cc-addr">0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168</span>
-      <div class="cc-copy" onclick="copyAddr(this,'0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168')"><svg viewBox="0 0 24 24"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg></div>
+      <span class="cc-label">Network</span>
+      <span class="cc-addr">Robinhood Chain Testnet · Chain ID 46630</span>
     </div>
     <div class="contract-chip">
       <span class="cc-label">MockUSDG (Testnet)</span>
       <span class="cc-addr">0xdDC7e17D6c06F8c5126b65fc9164481D87e6edE4</span>
-      <div class="cc-copy" onclick="copyAddr(this,'0xdDC7e17D6c06F8c5126b65fc9164481D87e6edE4')"><svg viewBox="0 0 24 24"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg></div>
+      <button class="cc-copy" type="button" aria-label="Copy MockUSDG contract address" onclick="copyAddr(this,'0xdDC7e17D6c06F8c5126b65fc9164481D87e6edE4')"><svg viewBox="0 0 24 24"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg></button>
     </div>
   </div>
 
-  <!-- Metrics (x402.org style) -->
-  <div class="section-label">Network Metrics</div>
+  <!-- Verifiable demo facts -->
+  <div class="section-label">Live demo facts</div>
   <div class="metrics">
-    <div class="metric">
-      <div class="icon">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 15H9V9h2v8zm4 0h-2V9h2v8z"/></svg>
-      </div>
-      <div class="label">Transactions</div>
-      <div class="val green">75.41M</div>
-    </div>
-    <div class="metric">
-      <div class="icon">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M11.8 10.9c-2.27-.59-3-1.2-3-2.15 0-1.09 1.01-1.85 2.7-1.85 1.78 0 2.44.85 2.5 2.1h2.21c-.07-1.72-1.12-3.3-3.21-3.81V3h-3v2.16c-1.94.42-3.5 1.68-3.5 3.61 0 2.31 1.91 3.46 4.7 4.13 2.5.6 3 1.48 3 2.41 0 .69-.49 1.79-2.7 1.79-2.06 0-2.87-.92-2.98-2.1h-2.2c.12 2.19 1.76 3.42 3.68 3.83V21h3v-2.15c1.95-.37 3.5-1.5 3.5-3.55 0-2.84-2.43-3.81-4.7-4.4z"/></svg>
-      </div>
-      <div class="label">Volume (30d)</div>
-      <div class="val">$24.24M</div>
-    </div>
-    <div class="metric">
-      <div class="icon">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg>
-      </div>
-      <div class="label">Buyers</div>
-      <div class="val">94.06K</div>
-    </div>
-    <div class="metric">
-      <div class="icon">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg>
-      </div>
-      <div class="label">Sellers</div>
-      <div class="val">22K</div>
-    </div>
+    <div class="metric"><div class="label">Protocol</div><div class="val green">x402 v2</div></div>
+    <div class="metric"><div class="label">Network</div><div class="val">eip155:46630</div></div>
+    <div class="metric"><div class="label">Demo toll</div><div class="val">0.5 MockUSDG</div></div>
+    <div class="metric"><div class="label">Settlement</div><div class="val">On-chain</div></div>
   </div>
 
   <!-- Feature grid -->
@@ -742,33 +754,33 @@ footer .bottom strong{color:var(--green-500)}
   <div class="feature-grid">
     <div class="feature-card">
       <div class="fc-icon"><svg viewBox="0 0 24 24"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg></div>
-      <h3>Instant Settlement</h3>
+      <h2>Instant Settlement</h2>
       <p>Payments settle on Robinhood Chain in seconds via EIP-3009 transferWithAuthorization. No waiting, no escrow.</p>
     </div>
     <div class="feature-card">
       <div class="fc-icon"><svg viewBox="0 0 24 24"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/></svg></div>
-      <h3>No Gas Fees</h3>
+      <h2>No Gas Fees</h2>
       <p>Users sign an off-chain authorization. The facilitator pays gas and settles on-chain. Your users never touch ETH.</p>
     </div>
     <div class="feature-card">
       <div class="fc-icon"><svg viewBox="0 0 24 24"><path d="M20 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4v-6h16v6zm0-10H4V6h16v2z"/></svg></div>
-      <h3>No API Keys</h3>
+      <h2>No API Keys</h2>
       <p>Forget signups, credentials, and monthly plans. Pay per request with USDG. The payment IS your authentication.</p>
     </div>
     <div class="feature-card">
       <div class="fc-icon"><svg viewBox="0 0 24 24"><path d="M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"/></svg></div>
-      <h3>One Line to Integrate</h3>
-      <p>Drop <code style="color:var(--green-500);font-family:'JetBrains Mono',monospace">hg.gate()</code> into any Express route. The 402 handshake is fully automated.</p>
+      <h2>Server-Owned Terms</h2>
+      <p>The resource server owns the amount, asset, payee, network, and URL. Payer-controlled payment terms are rejected.</p>
     </div>
     <div class="feature-card">
       <div class="fc-icon"><svg viewBox="0 0 24 24"><path d="M11 15h2v2h-2zm0-8h2v6h-2zm.99-5C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z"/></svg></div>
-      <h3>Open Standard</h3>
-      <p>Built on x402, the open HTTP 402 payment protocol from Coinbase and a16z. No lock-in, no proprietary rails.</p>
+      <h2>Open Standard</h2>
+      <p>Built on the x402 v2 protocol and standard EIP-712/EIP-3009 signatures. Inspect the wire format and source yourself.</p>
     </div>
     <div class="feature-card">
       <div class="fc-icon"><svg viewBox="0 0 24 24"><path d="M3.5 18.49l6-6.01 4 4L22 6.92l-1.41-1.41-7.09 7.97-4-4L2 16.99z"/></svg></div>
-      <h3>Micro-Priced</h3>
-      <p>Charge 0.5 USDG per call — or any amount. Perfect for pay-as-you-go APIs, data feeds, and AI agents.</p>
+      <h2>Wallet-Native</h2>
+      <p>The browser wallet signs the authorization. No private key is embedded in the page, submitted to the API, or stored by hoodgate.</p>
     </div>
   </div>
 
@@ -811,26 +823,22 @@ footer .bottom strong{color:var(--green-500)}
     </div>
   </div>
 
-  <!-- Code showcase -->
-  <div class="section-label">Integration</div>
+  <!-- Wire-level showcase: only shipped behavior -->
+  <div class="section-label">Wire protocol</div>
   <div class="code-card">
     <div class="header">
       <div class="traffic"><span class="r"></span><span class="y"></span><span class="g"></span></div>
-      <span class="title">Accept payments with a single line of code</span>
+      <span class="title">The endpoint answers with canonical x402 v2 payment terms</span>
     </div>
     <div class="body">
-      <span class="line"><span class="kw">import</span> { <span class="fn">hoodgate</span> } <span class="kw">from</span> <span class="str">"hoodgate"</span>;</span>
+      <span class="line"><span class="prompt">$</span> curl -i -X POST https://hoodgate.net/weather \</span>
+      <span class="line"><span class="indent"></span>-H <span class="str">"content-type: application/json"</span> \</span>
+      <span class="line"><span class="indent"></span>-d <span class="str">'{"city":"Jakarta"}'</span></span>
       <span class="line">&nbsp;</span>
-      <span class="line"><span class="cm">// Configure your toll gate</span></span>
-      <span class="line"><span class="kw">const</span> hg = <span class="fn">hoodgate</span>({</span>
-      <span class="line"><span class="indent"></span><span class="fn">price</span>: <span class="str">"0.5"</span>, <span class="cm">// USDG</span></span>
-      <span class="line"><span class="indent"></span><span class="fn">network</span>: <span class="str">"eip155:46630"</span>, <span class="cm">// Robinhood Chain</span></span>
-      <span class="line"><span class="indent"></span><span class="fn">token</span>: <span class="str">"USDG"</span>,</span>
-      <span class="line">});</span>
-      <span class="line">&nbsp;</span>
-      <span class="line"><span class="cm">// Protect any endpoint</span></span>
-      <span class="line"><span class="fn">app</span>.<span class="fn">post</span>(<span class="str">"/weather"</span>, hg.<span class="fn">gate</span>(), <span class="fn">handler</span>);</span>
-      <span class="line"><span class="cm">// ← 402 Payment Required → 200 OK with data</span></span>
+      <span class="line"><span class="kw">HTTP/2 402</span></span>
+      <span class="line"><span class="fn">payment-required:</span> <span class="cm">&lt;base64 x402 v2 challenge&gt;</span></span>
+      <span class="line"><span class="fn">amount:</span> <span class="str">"500000"</span> <span class="cm">// 0.5 MockUSDG</span></span>
+      <span class="line"><span class="fn">network:</span> <span class="str">"eip155:46630"</span></span>
     </div>
   </div>
 
@@ -858,8 +866,8 @@ footer .bottom strong{color:var(--green-500)}
   </div>
 
   <!-- Controls -->
-  <div class="controls-wrapper">
-    <div class="section-label" style="margin-bottom:16px">Try It</div>
+  <div class="controls-wrapper" id="demo">
+    <div class="section-label" style="margin-bottom:16px">Run the testnet flow</div>
     <div class="controls-row">
       <div class="input-wrap"><span class="prefix">$ city=</span><input id="city" placeholder="Tokyo, London, Jakarta..." value="Jakarta"></div>
       <button class="btn" id="fetch">▶ Execute Payment</button>
@@ -892,9 +900,9 @@ footer .bottom strong{color:var(--green-500)}
       <span class="title">hoodgate — EIP-3009 authorization flow</span>
     </div>
     <div class="body" id="term">
-      <div class="log-line"><span class="ts">[00:00]</span><span class="prompt">$</span> Welcome to hoodgate. The HTTP 402 toll gate on Robinhood Chain.</div>
-      <div class="log-line"><span class="ts">[00:00]</span><span class="prompt">$</span> Token: <span class="val">MockUSDG</span> @ <span class="hash">0xdDC7...edE4</span> | Facilitator: <span class="val">localhost:3001</span></div>
-      <div class="log-line"><span class="ts">[00:00]</span><span class="prompt">$</span> Ready. Enter a city name and execute payment.</div>
+      <div class="log-line"><span class="ts">[READY]</span><span class="prompt">$</span> hoodgate testnet demo initialized.</div>
+      <div class="log-line"><span class="ts">[TOKEN]</span><span class="prompt">$</span> MockUSDG @ <span class="hash">0xdDC7...edE4</span> · Chain ID <span class="val">46630</span></div>
+      <div class="log-line"><span class="ts">[NEXT]</span><span class="prompt">$</span> Enter a city. Runtime status will appear here after each real request.</div>
     </div>
   </div>
 
@@ -923,7 +931,7 @@ footer .bottom strong{color:var(--green-500)}
           <span class="title">ON-CHAIN SETTLEMENT</span>
         </div>
         <div class="body">
-          <div class="row"><span class="k">TX Hash</span><span class="v green"><a id="r-tx-link" target="_blank" href="#"><span id="r-tx"></span></a></span></div>
+          <div class="row"><span class="k">TX Hash</span><span class="v green"><a id="r-tx-link" target="_blank" rel="noopener"><span id="r-tx"></span></a></span></div>
           <div class="row"><span class="k">From</span><span class="v" id="r-from"></span></div>
           <div class="row"><span class="k">To</span><span class="v" id="r-to"></span></div>
           <div class="row"><span class="k">Amount</span><span class="v" id="r-amt"></span></div>
@@ -933,41 +941,19 @@ footer .bottom strong{color:var(--green-500)}
     </div>
   </div>
 
-  <!-- Pricing -->
-  <div class="section-label">Pricing</div>
-  <div class="pricing-row">
-    <div class="pricing-card">
-      <div class="name">Per Request</div>
-      <div class="price">0.5 <span class="unit">USDG</span></div>
-      <div class="desc">Pay as you go. No commitment. No subscription.</div>
-      <ul class="feats">
-        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>Real-time settlement</li>
-        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>No gas fees</li>
-        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>HTTP 402 native</li>
-      </ul>
-      <a href="#" class="btn primary">Try Now</a>
-    </div>
+  <!-- Demo terms -->
+  <div class="section-label">Demo terms</div>
+  <div class="pricing-row single">
     <div class="pricing-card featured">
-      <div class="name">Batch</div>
-      <div class="price">0.3 <span class="unit">USDG</span></div>
-      <div class="desc">Bulk discount for high-volume requests. Perfect for APis.</div>
+      <div class="name">Robinhood Chain Testnet</div>
+      <div class="price">0.5 <span class="unit">MockUSDG / request</span></div>
+      <div class="desc">A real on-chain testnet settlement using a token with no monetary value.</div>
       <ul class="feats">
-        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>Batch settlement</li>
-        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>Volume discount</li>
-        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>Priority support</li>
+        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>Browser-wallet signature</li>
+        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>Facilitator-sponsored gas</li>
+        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>Verifiable explorer transaction</li>
       </ul>
-      <a href="#" class="btn primary">Coming Soon</a>
-    </div>
-    <div class="pricing-card">
-      <div class="name">Custom</div>
-      <div class="price">—</div>
-      <div class="desc">Custom pricing for enterprise deployments. Self-hosted options.</div>
-      <ul class="feats">
-        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>Self-hosted facilitator</li>
-        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>Custom token support</li>
-        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>SLA guaranteed</li>
-      </ul>
-      <a href="#" class="btn outline">Contact</a>
+      <a href="#demo" class="btn primary">Run the demo</a>
     </div>
   </div>
 
@@ -1000,19 +986,19 @@ footer .bottom strong{color:var(--green-500)}
   <div class="section-label">FAQ</div>
   <div class="faq">
     <div class="faq-item">
-      <div class="q" onclick="this.parentElement.classList.toggle('open')">What is HTTP 402?<span class="chev"><svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></span></div>
+      <button class="q" type="button" aria-expanded="true" onclick="toggleFaq(this)">What is HTTP 402?<span class="chev"><svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></span></button>
       <div class="a"><p>402 Payment Required is a reserved HTTP status code from the original spec, unused for decades. x402 revives it: the server replies 402 with payment terms, the client pays, and retries. hoodgate implements this on Robinhood Chain.</p></div>
     </div>
     <div class="faq-item">
-      <div class="q" onclick="this.parentElement.classList.toggle('open')">Do my users need ETH for gas?<span class="chev"><svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></span></div>
+      <button class="q" type="button" aria-expanded="false" onclick="toggleFaq(this)">Do my users need ETH for gas?<span class="chev"><svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></span></button>
       <div class="a"><p>No. Users sign an EIP-3009 authorization off-chain — a gasless signature. The facilitator submits the transaction and pays gas. Users only need USDG.</p></div>
     </div>
     <div class="faq-item">
-      <div class="q" onclick="this.parentElement.classList.toggle('open')">Is this custodial?<span class="chev"><svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></span></div>
+      <button class="q" type="button" aria-expanded="false" onclick="toggleFaq(this)">Is this custodial?<span class="chev"><svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></span></button>
       <div class="a"><p>No. The EIP-3009 signature authorizes exactly one transfer of a fixed amount to a fixed recipient. hoodgate never holds user funds and cannot move more than authorized.</p></div>
     </div>
     <div class="faq-item">
-      <div class="q" onclick="this.parentElement.classList.toggle('open')">Can I self-host the facilitator?<span class="chev"><svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></span></div>
+      <button class="q" type="button" aria-expanded="false" onclick="toggleFaq(this)">Can I self-host the facilitator?<span class="chev"><svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></span></button>
       <div class="a"><p>Yes. The facilitator is open source. Run your own, point hoodgate at it, and use any EIP-3009 token you like. No dependency on our infrastructure.</p></div>
     </div>
   </div>
@@ -1036,30 +1022,30 @@ footer .bottom strong{color:var(--green-500)}
   <div class="inner">
     <div class="col">
       <div class="brand"><div class="icon"><svg viewBox="0 0 32 32" fill="none"><path d="M10 30C10 30 28 18 30 6C30 6 28 2 26 2C24 2 22 4 18 10C14 16 8 24 6 28C4 30 6 32 8 30C8 30 9 30 10 30Z" fill="currentColor"/><path d="M26 2L12 20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M14 14L20 8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M10 22L16 16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M18 6L22 10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></div>hoodgate</div>
-      <div class="about">HTTP 402 Payment Rail on Robinhood Chain. Pay USDG via EIP-3009, settle on-chain, get data. No API keys. No subscriptions. Just open standards.</div>
+      <div class="about">A public x402 v2 testnet demo for Robinhood Chain. Sign MockUSDG via EIP-3009, settle on-chain, and inspect the result.</div>
     </div>
     <div class="col">
-      <h4>Protocol</h4>
+      <h2>Protocol</h2>
       <a href="https://x402.org" target="_blank">x402</a>
       <a href="https://docs.x402.org" target="_blank">Documentation</a>
       <a href="https://eips.ethereum.org/EIPS/eip-3009" target="_blank">EIP-3009</a>
       <a href="https://eips.ethereum.org/EIPS/eip-712" target="_blank">EIP-712</a>
     </div>
     <div class="col">
-      <h4>Network</h4>
+      <h2>Network</h2>
       <a href="https://robinhood.com/chain" target="_blank">Robinhood Chain</a>
       <a href="https://explorer.testnet.chain.robinhood.com" target="_blank">Testnet Explorer</a>
       <a href="https://robinhoodchain.blockscout.com" target="_blank">Mainnet Explorer</a>
       <a href="https://docs.robinhood.com/chain/" target="_blank">RH Docs</a>
     </div>
     <div class="col">
-      <h4>Resources</h4>
-      <a href="https://github.com/x402-foundation" target="_blank">GitHub</a>
-      <a href="https://github.com/nousresearch/hermes" target="_blank">Hermes Agent</a>
-      <a href="#">Source Code</a>
+      <h2>Resources</h2>
+      <a href="https://github.com/peaceofheaven777/x402" target="_blank" rel="noopener">Source Code</a>
+      <a href="https://github.com/x402-foundation" target="_blank" rel="noopener">x402 Foundation</a>
+      <a href="https://github.com/nousresearch/hermes" target="_blank" rel="noopener">Hermes Agent</a>
     </div>
   </div>
-  <div class="bottom"><strong>hoodgate</strong> · HTTP 402 Payment Rail for Robinhood Chain · Built with the <strong>x402</strong> protocol</div>
+  <div class="bottom"><strong>hoodgate</strong> · Public testnet demo · Built with the <strong>x402 v2</strong> protocol</div>
 </footer>
 
   <script>
@@ -1073,55 +1059,14 @@ footer .bottom strong{color:var(--green-500)}
       });
     }
 
-    // Ticker marquee — synthetic on-chain activity
-    (function(){
-      const cities=['Jakarta','Tokyo','Berlin','Lagos','Bangalore','São Paulo','Seoul','Dubai','Singapore','Toronto','Paris','Madrid','Sydney','Cairo','Mumbai','London','NYC','Miami'];
-      const addrs=['0xad42','0xf8b1','0x7cd3','0x2a90','0x9ef4','0xbc07','0x51ea','0x3d6c','0xa245','0xe918','0x0b7f','0xc31d'];
-      const track=document.getElementById('ticker-track');
-      if(!track) return;
-      const items=[];
-      for(let i=0;i<24;i++){
-        const c=cities[Math.floor(Math.random()*cities.length)];
-        const a=addrs[Math.floor(Math.random()*addrs.length)];
-        const sec=(Math.floor(Math.random()*45)+1)+'s ago';
-        items.push('<div class="item"><span class="dot"></span><span class="buy">PAID</span> <span class="amt">0.5 USDG</span> <span class="addr">'+a+'…</span> → <span class="addr">weather/'+c+'</span> <span class="addr" style="color:var(--gray-400)">·</span> <span class="addr">'+sec+'</span></div>');
-      }
-      // duplicate for seamless loop
-      track.innerHTML = items.join('') + items.join('');
-    })();
-
-    // FAQ auto-open first item
-    document.querySelector('.faq-item')?.classList.add('open');
-
-    // Count-up animation for metrics
-    function animateVal(el, start, end, dur, suffix){
-      const startTime = performance.now();
-      const step = (now) => {
-        const p = Math.min((now - startTime) / dur, 1);
-        const eased = 1 - Math.pow(1 - p, 3);
-        const val = start + (end - start) * eased;
-        el.textContent = (val >= 1000000 ? (val/1000000).toFixed(2)+'M' : val >= 1000 ? (val/1000).toFixed(2)+'K' : val.toFixed(0)) + (suffix||'');
-        if(p < 1) requestAnimationFrame(step);
-      };
-      requestAnimationFrame(step);
+    function toggleFaq(button){
+      const item = button.parentElement;
+      const isOpen = item.classList.toggle('open');
+      button.setAttribute('aria-expanded', String(isOpen));
     }
-    // Trigger when metrics enter viewport
-    const io = new IntersectionObserver((entries)=>{
-      entries.forEach(e=>{
-        if(e.isIntersecting){
-          const vals = e.target.querySelectorAll('.val');
-          if(vals[0]) animateVal(vals[0], 0, 75410000, 1400);
-          if(vals[1]) animateVal(vals[1], 0, 24240000, 1400, ''); // handled below with $
-          if(vals[2]) animateVal(vals[2], 0, 94060, 1400);
-          if(vals[3]) animateVal(vals[3], 0, 22000, 1400);
-          // prepend $ for volume
-          setTimeout(()=>{if(vals[1]) vals[1].textContent = '$'+vals[1].textContent},1420);
-          io.disconnect();
-        }
-      });
-    },{threshold:0.3});
-    const metrics = document.querySelector('.metrics');
-    if(metrics) io.observe(metrics);
+
+    // Open the first FAQ item without fabricating runtime activity.
+    document.querySelector('.faq-item')?.classList.add('open');
   </script>
   <script src="/client.js"></script>
 
@@ -1136,5 +1081,5 @@ app.use("/", express.static(path.join(process.cwd(), "dist")));
 // ── Health ─────────────────────────────────────────────────
 app.get("/health", (_req, res) => res.json({ status: "ok" }));
 
-app.listen(PORT, () => console.log("Weather API + UI on :" + PORT));
+app.listen(PORT, HOST, () => console.log(`Weather API + UI on ${HOST}:${PORT}`));
 export default app;

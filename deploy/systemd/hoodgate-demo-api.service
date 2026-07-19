@@ -3,6 +3,8 @@ Description=Hoodgate demo API (x402-protected weather resource)
 Documentation=https://github.com/hoodgate/hoodgate
 After=network-online.target hoodgate-facilitator.service
 Wants=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=60
 # Not a hard dep — the demo API will still start if the facilitator is
 # down, and its /weather calls will surface the outage via 502.
 
@@ -19,8 +21,6 @@ Environment=NODE_ENV=production
 
 Restart=always
 RestartSec=3s
-StartLimitBurst=5
-StartLimitIntervalSec=60
 
 KillSignal=SIGTERM
 TimeoutStopSec=15
@@ -41,9 +41,10 @@ RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
-MemoryDenyWriteExecute=true
+# V8 JIT maps executable pages at runtime; enabling this makes Node abort.
+MemoryDenyWriteExecute=false
 SystemCallArchitectures=native
-SystemCallFilter=@system-service
+SystemCallFilter=@system-service pkey_alloc pkey_free pkey_mprotect
 SystemCallFilter=~@privileged @resources
 
 [Install]
