@@ -92,6 +92,8 @@ cd demo-api       && npm ci && npm run build && cd ..
 install -d -m 755 /opt/hoodgate/rh-facilitator/dist /opt/hoodgate/demo-api/dist
 install -m 644 rh-facilitator/dist/index.cjs  /opt/hoodgate/rh-facilitator/dist/
 install -m 644 demo-api/dist/server.cjs        /opt/hoodgate/demo-api/dist/
+install -m 644 demo-api/dist/client.js         /opt/hoodgate/demo-api/dist/
+install -m 644 demo-api/dist/site.css          /opt/hoodgate/demo-api/dist/
 ```
 
 ### 2.3 systemd
@@ -302,27 +304,36 @@ addresses from one IP, it's a shared egress. Bump the per-IP window in
 
 ## 7. Deploying a new build
 
-Zero-downtime-ish deploy (a few seconds of 502 possible during the swap):
+The demo API is a three-file release (`server.cjs`, `client.js`, `site.css`).
+Use the guarded deploy script so they are activated as one unit:
 
 ```bash
 cd /opt/hoodgate-src
-git pull
-cd rh-facilitator && npm ci && npm run build
-
-# Stage the new artifact side-by-side
-install -m 644 dist/index.cjs /opt/hoodgate/rh-facilitator/dist/index.cjs.new
-
-# Atomic swap + restart
-mv /opt/hoodgate/rh-facilitator/dist/index.cjs.new /opt/hoodgate/rh-facilitator/dist/index.cjs
-systemctl restart hoodgate-facilitator
-
-# Verify
-curl -s http://127.0.0.1:3011/health | jq
-curl -s http://127.0.0.1:3011/metrics | grep facilitator_up
+bash scripts/deploy-demo-api.sh
 ```
 
-**Rollback:** keep the previous `dist/index.cjs` around as `index.cjs.prev`;
-`mv` it back + restart.
+The script runs the full CI smoke gate, stages checksummed artifacts, exchanges
+the live and staged directories atomically with `renameat2(RENAME_EXCHANGE)`,
+restarts only `hoodgate-demo-api`, then validates local and public health,
+security headers, browser assets, HTTP 402, malformed JSON, and method handling.
+
+If restart or any verification fails, its error trap atomically restores the
+previous release, restarts the service, and checks rollback health. Successful
+releases retain timestamped checksums plus the two newest rollback directories.
+Do not set `SKIP_GATES=1` for production deployments; that option exists only
+for isolated deploy-script tests.
+
+Before applying proxy changes, install the Cloudflare real-IP snippet and test
+nginx without interrupting the active configuration:
+
+```bash
+install -m 644 deploy/nginx/hoodgate-cloudflare-realip.conf \
+  /etc/nginx/snippets/hoodgate-cloudflare-realip.conf
+nginx -t && systemctl reload nginx
+```
+
+Express must keep `TRUST_PROXY_HOPS=1`. nginx is the single trusted hop and
+forwards only the normalized client address.
 
 ---
 

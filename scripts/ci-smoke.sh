@@ -49,8 +49,8 @@ fail() { printf "\033[31m✘ %s\033[0m\n" "$1"; }
 # ── Cleanup: kill any child processes we started, on any exit path ──
 cleanup() {
   local code=$?
-  [[ -n "$FAC_PID" ]] && kill "$FAC_PID" 2>/dev/null || true
-  [[ -n "$DEMO_PID" ]] && kill "$DEMO_PID" 2>/dev/null || true
+  if [[ -n "$FAC_PID" ]]; then kill "$FAC_PID" 2>/dev/null || true; fi
+  if [[ -n "$DEMO_PID" ]]; then kill "$DEMO_PID" 2>/dev/null || true; fi
   if [[ $code -ne 0 ]]; then
     fail "SMOKE TEST FAILED (exit $code) — logs in $LOG_DIR"
     echo "--- facilitator.log (last 40 lines) ---"
@@ -109,12 +109,9 @@ ok "rh-facilitator typechecked + built → dist/index.cjs"
 
 step "1/7 — install + build demo-api"
 ( cd "$DEMO_DIR" && npm ci --silent \
-    && npx tsc --noEmit \
-    && npx esbuild server.ts \
-        --bundle --platform=node --format=cjs --outfile=dist/server.cjs \
-    && npm test \
-    && install -m 0644 client.js dist/client.js )
-ok "demo-api typechecked + tested + built → dist/server.cjs + dist/client.js"
+    && npm run build \
+    && npm test )
+ok "demo-api typechecked + tested + built → dist/server.cjs + dist/client.js + dist/site.css"
 
 # ── 2. Unit tests ─────────────────────────────────────────────────────
 step "2/7 — unit tests (rh-facilitator)"
@@ -185,13 +182,33 @@ ok "/metrics exposes facilitator_up + facilitator_verify_total"
 step "6/7 — demo-api root page contains expected markup"
 curl -s -o "$LOG_DIR/root.html" "http://127.0.0.1:$DEMO_PORT/"
 grep -qi "<html" "$LOG_DIR/root.html" || { fail "root page is not HTML"; exit 1; }
+curl -s -D "$LOG_DIR/root.headers" -o "$LOG_DIR/root.html" "http://127.0.0.1:$DEMO_PORT/"
 curl -s -o "$LOG_DIR/client.js" "http://127.0.0.1:$DEMO_PORT/client.js"
-grep -q 'ethers.BrowserProvider' "$LOG_DIR/client.js" || { fail "browser-wallet client.js was not deployed"; exit 1; }
-if grep -Eq '\b0x[0-9a-fA-F]{64}\b|PRIVATE_KEY|new[[:space:]]+ethers\.Wallet' "$LOG_DIR/client.js"; then
-  fail "client.js contains private-key material"
+curl -s -o "$LOG_DIR/site.css" "http://127.0.0.1:$DEMO_PORT/site.css"
+grep -q 'eth_requestAccounts' "$LOG_DIR/client.js" || { fail "browser-wallet client.js was not deployed"; exit 1; }
+grep -q 'id="mint-token"' "$LOG_DIR/root.html" || { fail "MockUSDG mint control missing"; exit 1; }
+grep -q 'functionName: "mint"' "$DEMO_DIR/browser.ts" || { fail "MockUSDG mint transaction missing"; exit 1; }
+grep -q 'payment-response' "$LOG_DIR/client.js" || { fail "canonical PAYMENT-RESPONSE handling missing"; exit 1; }
+grep -qi '^content-security-policy:.*script-src '\''self'\''' "$LOG_DIR/root.headers" || { fail "strict CSP missing"; exit 1; }
+grep -qi '^x-frame-options: DENY' "$LOG_DIR/root.headers" || { fail "frame protection missing"; exit 1; }
+if grep -qi '^x-powered-by:' "$LOG_DIR/root.headers"; then fail "Express fingerprint header exposed"; exit 1; fi
+# Bundled viem contains public 32-byte ABI/hash constants and general wallet
+# classes, so generic 64-hex/`new Wallet` scans are false positives here.
+# Scan raw first-party browser source for key-shaped literals, and scan both
+# source + bundle for APIs/names that actually ingest private keys.
+if grep -Eq '\b0x[0-9a-fA-F]{64}\b|PRIVATE_KEY|FACILITATOR_PRIVATE_KEY|CLIENT_KEY|privateKeyToAccount' "$DEMO_DIR/browser.ts"; then
+  fail "browser.ts contains private-key material or a key-ingestion API"
   exit 1
 fi
-ok "demo-api served the inline HTML page"
+if grep -Eq 'PRIVATE_KEY|FACILITATOR_PRIVATE_KEY|CLIENT_KEY|privateKeyToAccount' "$LOG_DIR/client.js"; then
+  fail "client.js contains a private-key name or key-ingestion API"
+  exit 1
+fi
+if grep -Eq 'cdn\.jsdelivr|fonts\.googleapis|<script[^>]+https://' "$LOG_DIR/root.html"; then
+  fail "root page contains third-party executable dependencies"
+  exit 1
+fi
+ok "demo-api served hardened self-hosted browser assets"
 
 # ── 7. Optional on-chain E2E ───────────────────────────────────────────
 # Requires TWO funded wallets: CLIENT_KEY (signs the EIP-3009 auth) and

@@ -22,6 +22,7 @@ apt-get install -y nginx certbot python3-certbot-nginx
 #    at this host's public IP. Wait for propagation.
 
 # 3) Drop the config in place, edit hostnames
+install -m 644 hoodgate-cloudflare-realip.conf /etc/nginx/snippets/hoodgate-cloudflare-realip.conf
 cp hoodgate.conf /etc/nginx/sites-available/hoodgate.conf
 $EDITOR /etc/nginx/sites-available/hoodgate.conf  # replace .example hostnames
 ln -sf /etc/nginx/sites-available/hoodgate.conf /etc/nginx/sites-enabled/hoodgate.conf
@@ -44,8 +45,11 @@ systemctl status certbot.timer
 
 ## Notes
 
-- **`TRUST_PROXY_HOPS`** in `facilitator.env` must be `1` for the direct
-  nginx → node topology used here. Behind Cloudflare add one more hop.
+- **`TRUST_PROXY_HOPS`** stays `1`: nginx is the only proxy Express trusts.
+  The Cloudflare real-IP snippet accepts `CF-Connecting-IP` only from official
+  Cloudflare networks, and nginx overwrites `X-Forwarded-For` with that
+  normalized address before proxying. Update the snippet when Cloudflare
+  publishes an IP-range change.
 - **`CORS_ORIGINS`** must list the full origin including scheme, e.g.
   `https://demo.hoodgate.example`. Missing scheme = the CORS check silently
   fails.

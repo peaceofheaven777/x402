@@ -4,15 +4,35 @@ import { describe, it } from "node:test";
 
 import { enforceServerPaymentRequirements } from "../payment-policy.js";
 
-describe("browser wallet security", () => {
-  it("does not ship a raw private key or instantiate a private-key wallet", () => {
-    const client = readFileSync(new URL("../client.js", import.meta.url), "utf8");
+const browser = readFileSync(new URL("../browser.ts", import.meta.url), "utf8");
+const server = readFileSync(new URL("../server.ts", import.meta.url), "utf8");
+const css = readFileSync(new URL("../site.css", import.meta.url), "utf8");
+const nginx = readFileSync(new URL("../../deploy/nginx/hoodgate.conf", import.meta.url), "utf8");
+const proxyEnv = readFileSync(new URL("../../deploy/systemd/demo-api.env.example", import.meta.url), "utf8");
 
-    assert.doesNotMatch(client, /\b0x[0-9a-fA-F]{64}\b/);
-    assert.doesNotMatch(client, /\bPRIVATE_KEY\b/);
-    assert.doesNotMatch(client, /new\s+ethers\.Wallet\s*\(/);
-    assert.match(client, /ethers\.BrowserProvider/);
-    assert.match(client, /eth_requestAccounts/);
+describe("browser wallet security", () => {
+  it("uses an injected wallet without shipping private-key material", () => {
+    assert.doesNotMatch(browser, /\b0x[0-9a-fA-F]{64}\b/);
+    assert.doesNotMatch(browser, /\bPRIVATE_KEY\b/);
+    assert.doesNotMatch(browser, /privateKeyToAccount|new\s+Wallet\s*\(/);
+    assert.match(browser, /eth_requestAccounts/);
+    assert.match(browser, /createWalletClient/);
+    assert.match(browser, /signTypedData/);
+  });
+
+  it("validates every fixed payment term before requesting a signature", () => {
+    assert.match(browser, /requirements\.scheme === "exact"/);
+    assert.match(browser, /requirements\.network === NETWORK/);
+    assert.match(browser, /requirements\.amount === PRICE_ATOMIC\.toString\(\)/);
+    assert.match(browser, /getAddress\(requirements\.asset\) === USDG/);
+    assert.match(browser, /getAddress\(requirements\.payTo\) === PAYEE/);
+    assert.match(browser, /DOMAIN_SEPARATOR/);
+  });
+
+  it("supports in-page test-token onboarding and a canonical payment response", () => {
+    assert.match(browser, /functionName: "mint"/);
+    assert.match(browser, /payment-response/);
+    assert.match(browser, /extensions: \{\}/);
   });
 });
 
@@ -25,7 +45,6 @@ describe("server-owned payment requirements", () => {
       asset: "0xdDC7e17D6c06F8c5126b65fc9164481D87e6edE4",
       payTo: "0xb3D0265a0e9Ab5C4B39c5E7735958572BE16E985",
       maxTimeoutSeconds: 60,
-      resource: "https://hoodgate.net/weather",
     };
     const maliciousAccepted = {
       ...canonical,
@@ -39,5 +58,37 @@ describe("server-owned payment requirements", () => {
     assert.deepEqual(selected, canonical);
     assert.notEqual(selected.payTo, maliciousAccepted.payTo);
     assert.notEqual(selected.amount, maliciousAccepted.amount);
+  });
+
+  it("keeps v2 resource metadata out of accepts entries", () => {
+    const requirementsBody = server.slice(server.indexOf("function paymentRequirements"), server.indexOf("function paymentRequired"));
+    assert.doesNotMatch(requirementsBody, /resource:|description:|mimeType:/);
+    assert.match(server, /serviceName: "hoodgate weather demo"/);
+  });
+});
+
+describe("web security and accessibility", () => {
+  it("serves a strict self-hosted content policy", () => {
+    assert.match(server, /script-src 'self'/);
+    assert.match(server, /style-src 'self'/);
+    assert.match(server, /frame-ancestors 'none'/);
+    assert.match(server, /app\.disable\("x-powered-by"\)/);
+    assert.doesNotMatch(server, /cdn\.jsdelivr|fonts\.googleapis|unsafe-inline/);
+  });
+
+  it("normalizes Cloudflare identity before the one-hop Express trust boundary", () => {
+    assert.match(server, /TRUST_PROXY_HOPS \|\| "1"/);
+    assert.match(proxyEnv, /^TRUST_PROXY_HOPS=1$/m);
+    assert.match(nginx, /hoodgate-cloudflare-realip\.conf/);
+    assert.match(nginx, /proxy_set_header X-Forwarded-For \$remote_addr;/);
+    assert.doesNotMatch(nginx, /proxy_add_x_forwarded_for/);
+  });
+
+  it("has labeled forms and live status regions", () => {
+    assert.match(server, /<label for="city">/);
+    assert.match(server, /role="status" aria-live="polite"/);
+    assert.match(server, /role="log" aria-live="polite"/);
+    assert.match(server, /class="skip-link"/);
+    assert.match(css, /prefers-reduced-motion/);
   });
 });

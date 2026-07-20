@@ -1,1085 +1,426 @@
-/**
- * hoodgate — HTTP 402 Payment Rail on Robinhood Chain
- * Flow: client requests → 402 Payment Required → EIP-3009 sign → settle on-chain → 200 + real weather
- */
-import express from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
+import path from "node:path";
 import { enforceServerPaymentRequirements } from "./payment-policy.js";
 
-const PORT = parseInt(process.env.PORT || "3005");
+const PORT = Number.parseInt(process.env.PORT || "3005", 10);
 const HOST = process.env.HOST || "127.0.0.1";
 const FACILITATOR = process.env.FACILITATOR_URL || "http://localhost:3001";
-const PRICE_USD = "0.5";
+const RESOURCE_URL_BASE = process.env.PUBLIC_URL || `http://localhost:${PORT}`;
+const USDG_ADDRESS = process.env.MOCK_USDG_ADDRESS || "0xdDC7e17D6c06F8c5126b65fc9164481D87e6edE4";
+const FACILITATOR_ADDRESS = process.env.FACILITATOR_ADDRESS || "0xb3D0265a0e9Ab5C4B39c5E7735958572BE16E985";
+const PRICE_ATOMIC = "500000";
+const PRICE_DISPLAY = "0.5 MockUSDG";
+const NETWORK = "eip155:46630";
+const WTTR_TIMEOUT_MS = Number.parseInt(process.env.WTTR_TIMEOUT_MS || "5000", 10);
+const FACILITATOR_VERIFY_TIMEOUT_MS = Number.parseInt(process.env.FACILITATOR_VERIFY_TIMEOUT_MS || "10000", 10);
+const FACILITATOR_SETTLE_TIMEOUT_MS = Number.parseInt(process.env.FACILITATOR_SETTLE_TIMEOUT_MS || "25000", 10);
+const RATE_LIMIT_WINDOW_MS = Number.parseInt(process.env.RATE_LIMIT_WINDOW_MS || "60000", 10);
+const RATE_LIMIT_MAX = Number.parseInt(process.env.RATE_LIMIT_MAX || "30", 10);
+const TRUST_PROXY_HOPS = Number.parseInt(process.env.TRUST_PROXY_HOPS || "1", 10);
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+
+if (!ADDRESS_RE.test(USDG_ADDRESS)) throw new Error("MOCK_USDG_ADDRESS must be a valid EVM address");
+if (!ADDRESS_RE.test(FACILITATOR_ADDRESS)) throw new Error("FACILITATOR_ADDRESS must be a valid EVM address");
 
 const app = express();
-app.use(express.json({ limit: "16kb" })); // payload is a city name + a signature blob, never large
+app.disable("x-powered-by");
+app.set("trust proxy", TRUST_PROXY_HOPS);
 
-// Upstream (wttr.in) hard cap. If wttr.in is slow, we DO NOT want to hold
-// an open connection while the client waits — they've already signed but
-// we haven't settled yet, so a timeout here means clean retry (no burned
-// nonce, no burned gas).
-const WTTR_TIMEOUT_MS = parseInt(process.env.WTTR_TIMEOUT_MS || "5000");
+const securityHeaders = (_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader("Content-Security-Policy", [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self' data:",
+    "font-src 'self'",
+    "connect-src 'self' https://rpc.testnet.chain.robinhood.com",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "frame-ancestors 'none'",
+    "form-action 'self'",
+    "upgrade-insecure-requests",
+  ].join("; "));
+  res.setHeader("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
+  res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+  res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+  next();
+};
+app.use(securityHeaders);
 
-// ── Fetch real weather from wttr.in directly ──────────────
-// Throws on any failure. Caller MUST NOT settle if this throws.
-async function fetchWeather(city: string): Promise<Record<string, any>> {
-  const url = `https://wttr.in/${encodeURIComponent(city)}?format=j1`;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), WTTR_TIMEOUT_MS);
-  try {
-    const resp = await fetch(url, {
-      headers: { "User-Agent": "curl/8.0" },
-      signal: ctrl.signal,
-    });
-    if (!resp.ok) throw new Error(`wttr.in returned ${resp.status}`);
-    const data = await resp.json() as any;
-    const curr = data.current_condition?.[0];
-    const area = data.nearest_area?.[0];
-    if (!curr || !area) throw new Error("wttr.in returned unexpected shape");
-    return {
-      city: area.areaName?.[0]?.value ?? city,
-      country: area.country?.[0]?.value ?? "",
-      temp_c: curr.temp_C,
-      temp_f: curr.temp_F,
-      condition: curr.weatherDesc?.[0]?.value ?? "",
-      humidity: curr.humidity,
-      wind: `${curr.winddir16Point} ${curr.windspeedMiles}mph`,
-      feels_like: curr.FeelsLikeF,
-      source: "wttr.in",
-    };
-  } finally {
-    clearTimeout(timer);
+app.use(express.json({ limit: "16kb", type: "application/json" }));
+
+interface RateEntry { count: number; resetAt: number }
+const rateEntries = new Map<string, RateEntry>();
+function weatherRateLimit(req: Request, res: Response, next: NextFunction) {
+  const now = Date.now();
+  const key = req.ip || req.socket.remoteAddress || "unknown";
+  const prior = rateEntries.get(key);
+  const entry = !prior || prior.resetAt <= now
+    ? { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS }
+    : { count: prior.count + 1, resetAt: prior.resetAt };
+  rateEntries.set(key, entry);
+  res.setHeader("RateLimit-Limit", String(RATE_LIMIT_MAX));
+  res.setHeader("RateLimit-Remaining", String(Math.max(0, RATE_LIMIT_MAX - entry.count)));
+  res.setHeader("RateLimit-Reset", String(Math.max(1, Math.ceil((entry.resetAt - now) / 1000))));
+  if (entry.count > RATE_LIMIT_MAX) {
+    res.setHeader("Retry-After", String(Math.max(1, Math.ceil((entry.resetAt - now) / 1000))));
+    return res.status(429).json({ x402Version: 2, error: "too many requests; retry after the current rate-limit window" });
   }
+  next();
 }
-
-// ── x402 v2 constants ───────────────────────────────────
-const USDG_ADDRESS = process.env.MOCK_USDG_ADDRESS || "0xdDC7e17D6c06F8c5126b65fc9164481D87e6edE4";
-const FACILITATOR_ADDRESS = process.env.FACILITATOR_ADDRESS || "";
-const RESOURCE_URL_BASE = process.env.PUBLIC_URL || `http://localhost:${PORT}`;
-const PRICE_ATOMIC = "500000"; // 0.5 USDG, 6 decimals, atomic decimal string per spec
+const rateSweep = setInterval(() => {
+  const now = Date.now();
+  for (const [key, entry] of rateEntries) if (entry.resetAt <= now) rateEntries.delete(key);
+}, RATE_LIMIT_WINDOW_MS);
+rateSweep.unref();
 
 function paymentRequirements() {
   return {
     scheme: "exact",
-    network: "eip155:46630",
+    network: NETWORK,
     amount: PRICE_ATOMIC,
     asset: USDG_ADDRESS,
     payTo: FACILITATOR_ADDRESS,
     maxTimeoutSeconds: 60,
-    resource: `${RESOURCE_URL_BASE}/weather`,
-    description: "Real-time weather data for a given city",
-    mimeType: "application/json",
     extra: { name: "USDG", version: "2" },
   };
 }
 
-// Canonical x402 v2 PaymentRequired object (per @x402/fetch SDK).
-function paymentRequired() {
+function paymentRequired(error = "PAYMENT-SIGNATURE header is required") {
   return {
     x402Version: 2,
-    accepts: [paymentRequirements()],
+    error,
     resource: {
       url: `${RESOURCE_URL_BASE}/weather`,
       description: "Real-time weather data for a given city",
       mimeType: "application/json",
+      serviceName: "hoodgate weather demo",
+      tags: ["weather", "testnet"],
     },
+    accepts: [paymentRequirements()],
     extensions: {},
   };
 }
 
-// Emit the 402 challenge in canonical SDK shape:
-//   - PAYMENT-REQUIRED header (base64 JSON) — primary v2 signal
-//   - JSON body — fallback / human-readable
-function send402(res: any, extra?: Record<string, any>) {
-  const pr = { ...paymentRequired(), ...(extra || {}) };
-  res.setHeader("PAYMENT-REQUIRED", Buffer.from(JSON.stringify(pr)).toString("base64"));
-  return res.status(402).json(pr);
+function setPaymentRequiredHeader(res: Response, error?: string) {
+  const challenge = paymentRequired(error);
+  res.setHeader("PAYMENT-REQUIRED", Buffer.from(JSON.stringify(challenge)).toString("base64"));
+  return challenge;
 }
 
-// ── Weather endpoint (paid via x402 v2 / PAYMENT-SIGNATURE) ─────────
-// City name: [letters, digits, space, hyphen, apostrophe, comma, period],
-// 1–64 chars. Enough for "St. Louis" / "Aix-en-Provence" / "Washington, D.C."
-// while rejecting SSRF payloads / control chars / oversized junk.
-const CITY_RE = /^[A-Za-z0-9 .,'\-]{1,64}$/;
+function send402(res: Response, error?: string) {
+  const challenge = setPaymentRequiredHeader(res, error);
+  return res.status(402).json(challenge);
+}
 
-app.post("/weather", async (req, res) => {
-  const raw = (req.body?.city as string) ?? "New York";
-  if (typeof raw !== "string" || !CITY_RE.test(raw)) {
+function setPaymentResponse(res: Response, settlement: Record<string, unknown>) {
+  const encoded = Buffer.from(JSON.stringify(settlement)).toString("base64");
+  res.setHeader("PAYMENT-RESPONSE", encoded);
+  res.setHeader("X-PAYMENT-RESPONSE", encoded);
+}
+
+async function callFacilitator(endpoint: "verify" | "settle", body: unknown) {
+  const timeout = endpoint === "verify" ? FACILITATOR_VERIFY_TIMEOUT_MS : FACILITATOR_SETTLE_TIMEOUT_MS;
+  const response = await fetch(`${FACILITATOR}/${endpoint}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeout),
+  });
+  const data = await response.json() as Record<string, unknown>;
+  if (!response.ok && response.status >= 500) throw new Error(`facilitator ${endpoint} returned ${response.status}`);
+  return data;
+}
+
+async function fetchWeather(city: string): Promise<Record<string, unknown>> {
+  const response = await fetch(`https://wttr.in/${encodeURIComponent(city)}?format=j1`, {
+    headers: { "User-Agent": "hoodgate/0.2 (+https://hoodgate.net)" },
+    signal: AbortSignal.timeout(WTTR_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`wttr.in returned ${response.status}`);
+  const data = await response.json() as any;
+  const current = data.current_condition?.[0];
+  const area = data.nearest_area?.[0];
+  if (!current || !area) throw new Error("wttr.in returned an unexpected response");
+  return {
+    city: area.areaName?.[0]?.value ?? city,
+    country: area.country?.[0]?.value ?? "",
+    temp_c: current.temp_C,
+    temp_f: current.temp_F,
+    condition: current.weatherDesc?.[0]?.value ?? "",
+    humidity: current.humidity,
+    wind: `${current.winddir16Point} ${current.windspeedMiles}mph`,
+    feels_like: current.FeelsLikeF,
+    source: "wttr.in",
+  };
+}
+
+const CITY_RE = /^[\p{L}\p{M}\p{N} .,'’\-]{1,64}$/u;
+function normalizeCity(input: unknown): string | null {
+  if (input === undefined) return "New York";
+  if (typeof input !== "string") return null;
+  const city = input.trim();
+  return city && CITY_RE.test(city) ? city : null;
+}
+
+app.post("/weather", weatherRateLimit, async (req, res) => {
+  const city = normalizeCity(req.body?.city);
+  if (!city) {
     return res.status(400).json({
       x402Version: 2,
-      error: "invalid city: must be 1–64 chars of [A-Za-z0-9 .,'-]",
+      error: "invalid city: use 1–64 letters, numbers, spaces, periods, commas, apostrophes, or hyphens",
     });
   }
-  const city = raw.trim();
-  // v2 canonical header is PAYMENT-SIGNATURE; accept legacy X-PAYMENT for back-compat.
-  const payHeader = (req.headers["payment-signature"] || req.headers["x-payment"]) as string | undefined;
 
-  if (!payHeader) {
-    return send402(res, { error: "PAYMENT-SIGNATURE header is required" });
-  }
+  const payHeader = (req.headers["payment-signature"] || req.headers["x-payment"]) as string | undefined;
+  if (!payHeader) return send402(res);
 
   let paymentPayload: any;
   try {
-    paymentPayload = JSON.parse(Buffer.from(payHeader, "base64").toString("utf-8"));
+    paymentPayload = JSON.parse(Buffer.from(payHeader, "base64").toString("utf8"));
   } catch {
-    return send402(res, { error: "malformed PAYMENT-SIGNATURE header" });
+    setPaymentRequiredHeader(res, "malformed PAYMENT-SIGNATURE header");
+    return res.status(400).json({ x402Version: 2, error: "malformed PAYMENT-SIGNATURE header" });
   }
 
-  // Merchant policy is authoritative. Never trust payer-controlled `accepted`
-  // fields for amount, asset, payee, network, or resource.
-  const requirements = enforceServerPaymentRequirements(
-    paymentRequirements(),
-    paymentPayload.accepted,
-  );
+  if (paymentPayload?.x402Version !== 2 || typeof paymentPayload?.payload !== "object") {
+    setPaymentRequiredHeader(res, "invalid x402 v2 payment payload");
+    return res.status(400).json({ x402Version: 2, error: "invalid x402 v2 payment payload" });
+  }
 
-  // Verify
-  let v: any;
+  const requirements = enforceServerPaymentRequirements(paymentRequirements(), paymentPayload.accepted);
+  const facilitatorBody = { x402Version: 2, paymentPayload, paymentRequirements: requirements };
+
+  let verification: any;
   try {
-    v = await (await fetch(`${FACILITATOR}/verify`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ x402Version: 2, paymentPayload, paymentRequirements: requirements }),
-    })).json();
-  } catch (e: any) { return res.status(502).json({ error: "facilitator down", detail: e.message }); }
-  if (!v.isValid) {
-    return res.status(402).json({
-      x402Version: 2, error: `Payment verification failed: ${v.invalidReason || "unknown"}`,
-      accepts: [paymentRequirements()],
-    });
+    verification = await callFacilitator("verify", facilitatorBody);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "unknown error";
+    return res.status(502).json({ x402Version: 2, error: "facilitator verification unavailable", detail });
+  }
+  if (!verification.isValid) {
+    return send402(res, `Payment verification failed: ${verification.invalidReason || "unknown"}`);
   }
 
-  // ── Fetch the goods BEFORE charging (fix C5) ──────────────────────
-  // The payment is verified (signature valid, funds committed) but NOT yet
-  // settled on-chain. Fetch the actual product first. If the upstream is
-  // down, we bail with 502 WITHOUT settling — the client's authorization
-  // nonce stays unused, so they can retry cleanly and no gas was burned.
-  // Only once we have real data do we broadcast the settlement tx.
-  let weather: any;
+  let weather: Record<string, unknown>;
   try {
     weather = await fetchWeather(city);
-  } catch (e: any) {
-    console.error("fetchWeather error (pre-settle, client NOT charged):", e.message);
+  } catch (error) {
+    console.error("fetchWeather failed before settlement:", error instanceof Error ? error.message : error);
     return res.status(502).json({
       x402Version: 2,
-      error: "upstream weather provider unavailable — payment was NOT settled, safe to retry",
-      accepts: [paymentRequirements()],
+      error: "weather provider unavailable; payment was not settled and is safe to retry",
     });
   }
 
-  // Settle on-chain — only now that we can actually deliver.
-  let settle: any = { success: false, transaction: "", network: requirements.network };
+  let settlement: any;
   try {
-    settle = await (await fetch(`${FACILITATOR}/settle`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ x402Version: 2, paymentPayload, paymentRequirements: requirements }),
-    })).json();
-  } catch (e: any) { console.error("settle error:", e.message); }
+    settlement = await callFacilitator("settle", facilitatorBody);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "unknown error";
+    const failed = { success: false, transaction: "", network: requirements.network, errorReason: detail };
+    setPaymentResponse(res, failed);
+    setPaymentRequiredHeader(res, "settlement service unavailable");
+    return res.status(502).json({ x402Version: 2, error: "settlement service unavailable", detail });
+  }
 
-  if (!settle.success) {
+  const settlementResponse = {
+    success: Boolean(settlement.success),
+    transaction: settlement.transaction || "",
+    network: settlement.network || requirements.network,
+    payer: settlement.payer,
+    errorReason: settlement.errorReason,
+  };
+  setPaymentResponse(res, settlementResponse);
+
+  if (!settlementResponse.success) {
+    setPaymentRequiredHeader(res, `Settlement failed: ${settlementResponse.errorReason || "unknown"}`);
     return res.status(402).json({
-      x402Version: 2, error: `Settlement failed: ${settle.errorReason || "unknown"}`,
+      x402Version: 2,
+      error: `Settlement failed: ${settlementResponse.errorReason || "unknown"}`,
       accepts: [paymentRequirements()],
     });
   }
 
-  // Settlement response header — v2 canonical is PAYMENT-RESPONSE; keep legacy X-PAYMENT-RESPONSE for back-compat.
-  const settlementResponse = {
-    success: settle.success,
-    transaction: settle.transaction,
-    network: settle.network,
-    payer: settle.payer,
-  };
-  const settlementB64 = Buffer.from(JSON.stringify(settlementResponse)).toString("base64");
-  res.setHeader("PAYMENT-RESPONSE", settlementB64);
-  res.setHeader("X-PAYMENT-RESPONSE", settlementB64);
-
-  res.json({ ...weather, paid: `${PRICE_USD} USDG`, settlement: settlementResponse });
+  return res.json({ ...weather, paid: PRICE_DISPLAY, settlement: settlementResponse });
 });
 
-// ── UI (single HTML with embedded 402 flow) ─────────────────
-app.get("/", (_req, res) => {
-  res.setHeader("Content-Type", "text/html");
-  res.send(`<!DOCTYPE html>
+app.all("/weather", (_req, res) => {
+  res.setHeader("Allow", "POST");
+  return res.status(405).json({ error: "method not allowed; use POST" });
+});
+
+const staticDir = path.join(process.cwd(), "dist");
+function sendStaticAsset(file: "client.js" | "site.css", contentType: string) {
+  return (_req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "no-cache, must-revalidate");
+    res.type(contentType).sendFile(path.join(staticDir, file));
+  };
+}
+app.get("/client.js", sendStaticAsset("client.js", "application/javascript"));
+app.get("/site.css", sendStaticAsset("site.css", "text/css"));
+
+function pageHtml() {
+  const asset = USDG_ADDRESS;
+  const payee = FACILITATOR_ADDRESS;
+  return `<!doctype html>
 <html lang="en">
 <head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
-<meta name="description" content="Run a real HTTP 402 payment flow on Robinhood Chain testnet: sign 0.5 MockUSDG, settle on-chain, and receive live weather data.">
-<meta name="theme-color" content="#070b12">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2300c805'/%3E%3Cpath d='M9 27s16-10 18-21c0 0-2-3-4-3s-4 3-7 8S8 24 7 26s1 3 2 1Z' fill='%23070b12'/%3E%3C/svg%3E'>
-<meta property="og:title" content="hoodgate · x402 testnet demo">
-<meta property="og:description" content="A working HTTP 402 payment flow with EIP-3009 and on-chain settlement.">
-<meta property="og:type" content="website">
-<meta property="og:url" content="https://hoodgate.net/">
-<title>hoodgate · x402 testnet demo</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Archivo:wght@700;800;900&display=swap" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/ethers@6.13.5/dist/ethers.umd.min.js"></script>
-<style>
-/* ── Reset ── */
-*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
-
-/* ── Design tokens ── */
-:root{
-  --bg:#070b12; --bg1:#0b0e14; --bg2:#0f1520; --bg3:#141b2a;
-  --panel:#0f1520; --panel2:#141b2a; --panel3:#1a2335;
-  --border:#1e2940; --border2:#2a3a55; --border3:#364a6a;
-  --gray-50:rgba(255,255,255,.04); --gray-100:rgba(255,255,255,.08);
-  --gray-200:rgba(255,255,255,.12); --gray-300:rgba(255,255,255,.20);
-  --gray-400:rgba(255,255,255,.48); --gray-500:rgba(255,255,255,.62);
-  --gray-600:rgba(255,255,255,.74); --gray-700:rgba(255,255,255,.84);
-  --gray-800:rgba(255,255,255,.90); --gray-900:#fff;
-  --green-50:rgba(0,200,5,.06); --green-100:rgba(0,200,5,.10);
-  --green-200:rgba(0,200,5,.18); --green-300:rgba(0,200,5,.30);
-  --green-400:rgba(0,200,5,.50); --green-500:#00C805;
-  --green-600:#00e820; --green-700:#1aff3a;
-  --green-800:#5cff73; --green-900:#8cff9c;
-  --g1:linear-gradient(135deg,var(--green-500),var(--green-600));
-  --g2:linear-gradient(180deg,var(--green-50),transparent);
-  --g-border:linear-gradient(135deg,var(--green-500),var(--green-600),var(--green-300));
-  --amber:#f59e0b; --red:#ef4444;
-  --up:#7DFFA0; --up-glow:rgba(125,255,160,.35); --up-bg:rgba(125,255,160,.08);
-  --down:#FF6B6B; --down-glow:rgba(255,107,107,.35); --down-bg:rgba(255,107,107,.08);
-  --card-glow:0 0 60px rgba(0,200,5,.12),0 24px 60px rgba(0,0,0,.5);
-  --shadow-sm:0 1px 3px rgba(0,0,0,.5),0 1px 2px rgba(0,0,0,.3);
-  --shadow-md:0 4px 16px rgba(0,0,0,.5),0 2px 8px rgba(0,0,0,.3);
-  --shadow-lg:0 8px 40px rgba(0,0,0,.6),0 4px 16px rgba(0,0,0,.3);
-  --shadow-xl:0 16px 64px rgba(0,0,0,.7),0 8px 24px rgba(0,0,0,.4);
-  --radius:14px; --radius-sm:8px; --radius-pill:999px;
-}
-html{scroll-behavior:smooth}
-body{font-family:'Inter',system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--gray-500);min-height:100vh;overflow-x:hidden;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
-body::before{content:'';position:fixed;top:-150px;left:-150px;width:700px;height:700px;background:radial-gradient(circle,rgba(0,200,5,.16) 0%,rgba(0,200,5,.06) 40%,transparent 70%);filter:blur(60px);pointer-events:none;z-index:0;animation:orbFloat1 20s ease-in-out infinite}
-body::after{content:'';position:fixed;bottom:-250px;right:-250px;width:900px;height:900px;background:radial-gradient(circle,rgba(0,200,5,.12) 0%,rgba(0,200,5,.04) 40%,transparent 70%);filter:blur(70px);pointer-events:none;z-index:0;animation:orbFloat2 25s ease-in-out infinite}
-@keyframes orbFloat1{0%,100%{transform:translate(0,0) scale(1)}50%{transform:translate(200px,100px) scale(1.2)}}
-@keyframes orbFloat2{0%,100%{transform:translate(0,0) scale(1)}50%{transform:translate(-150px,-200px) scale(1.1)}}
-.grid-bg{position:fixed;top:0;left:0;width:100%;height:100%;background-image:linear-gradient(rgba(0,200,5,0.03) 1px,transparent 1px),linear-gradient(90deg,rgba(0,200,5,0.03) 1px,transparent 1px),url("data:image/svg+xml,%3Csvg width='60' height='60' viewBox='0 0 60 60' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' fill-rule='evenodd'%3E%3Cg fill='%2300C805' fill-opacity='0.015'%3E%3Cpath d='M36 34v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zm0-30V0h-2v4h-4v2h4v4h2V6h4V4h-4zM6 34v-4H4v4H0v2h4v4h2v-4h4v-2H6zM6 4V0H4v4H0v2h4v4h2V6h4V4H6z'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E");background-size:60px 60px,60px 60px,60px 60px;pointer-events:none;z-index:0;mask-image:radial-gradient(ellipse at center,black 20%,transparent 80%)}
-
-/* ── Top bar ── */
-.topbar{background:rgba(0,0,0,.8);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);color:var(--gray-500);font-size:.66rem;font-weight:500;letter-spacing:.8px;padding:9px 24px;text-align:center;position:relative;z-index:20}
-.topbar strong{color:var(--green-500)}
-.topbar a{color:var(--green-500);text-decoration:none;margin-left:8px}
-.topbar a:hover{text-decoration:underline}
-
-/* ── Live badge ── */
-.live-badge{display:inline-flex;align-items:center;gap:7px;background:var(--green-50);border:1px solid var(--green-200);border-radius:var(--radius-pill);padding:5px 14px;font-size:.62rem;font-weight:600;color:var(--green-500);text-transform:uppercase;letter-spacing:1.5px;font-family:'JetBrains Mono',monospace}
-.live-badge .pulse{width:7px;height:7px;background:var(--green-500);border-radius:50%;box-shadow:0 0 8px var(--green-500);animation:pulse 1.6s infinite;position:relative}
-.live-badge .pulse::after{content:'';position:absolute;inset:-3px;border-radius:50%;border:1px solid var(--green-500);animation:pulseRing 1.6s infinite}
-@keyframes pulseRing{0%{transform:scale(1);opacity:1}100%{transform:scale(2.2);opacity:0}}
-
-/* ── Contract bar ── */
-.contract-bar{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:48px}
-.contract-chip{display:flex;align-items:center;gap:12px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius-pill);padding:8px 8px 8px 16px;transition:all .25s;flex:1;min-width:280px}
-.contract-chip:hover{border-color:var(--border2);box-shadow:var(--shadow-sm)}
-.contract-chip .cc-label{font-size:.58rem;font-weight:600;text-transform:uppercase;letter-spacing:1.5px;color:var(--gray-400);white-space:nowrap}
-.contract-chip .cc-addr{font-family:'JetBrains Mono',monospace;font-size:.68rem;color:var(--gray-700);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.contract-chip .cc-copy{background:var(--green-50);border:1px solid var(--green-200);border-radius:var(--radius-pill);width:30px;height:30px;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:all .2s;flex-shrink:0}
-.contract-chip .cc-copy:hover{background:var(--green-100)}
-.contract-chip .cc-copy svg{width:13px;height:13px;fill:var(--green-500)}
-.contract-chip .cc-copy.copied{background:var(--green-500)}
-.contract-chip .cc-copy.copied svg{fill:#000}
-
-/* ── Feature grid (Robinfun style) ── */
-.feature-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-bottom:48px}
-@media(max-width:768px){.feature-grid{grid-template-columns:1fr}}
-.feature-card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:28px;transition:all .3s cubic-bezier(.4,0,.2,1);position:relative;overflow:hidden}
-.feature-card::before{content:'';position:absolute;top:0;left:0;right:0;height:100%;background:radial-gradient(circle at 50% 0%,var(--green-50),transparent 70%);opacity:0;transition:opacity .3s}
-.feature-card::after{content:'';position:absolute;inset:0;background:linear-gradient(115deg,transparent 30%,rgba(200,255,0,.08) 50%,transparent 70%);transform:translateX(-100%);transition:transform .9s cubic-bezier(.4,0,.2,1);pointer-events:none}
-.feature-card:hover{border-color:var(--green-300);transform:translateY(-4px);box-shadow:var(--card-glow)}
-.feature-card:hover::before{opacity:1}
-.feature-card:hover::after{transform:translateX(100%)}
-.feature-card .fc-icon{width:48px;height:48px;border-radius:12px;background:var(--green-50);border:1px solid var(--green-200);display:flex;align-items:center;justify-content:center;margin-bottom:18px;color:var(--green-500);position:relative;z-index:1}
-.feature-card .fc-icon svg{width:24px;height:24px;fill:currentColor}
-.feature-card h2{font-size:1rem;font-weight:700;color:var(--gray-800);margin-bottom:8px;position:relative;z-index:1}
-.feature-card p{font-size:.78rem;color:var(--gray-500);line-height:1.7;position:relative;z-index:1}
-
-/* ── Roadmap ── */
-.roadmap{position:relative;margin-bottom:48px;padding-left:32px}
-.roadmap::before{content:'';position:absolute;left:8px;top:8px;bottom:8px;width:2px;background:linear-gradient(180deg,var(--green-500),var(--border))}
-.roadmap .rm-item{position:relative;padding:0 0 28px 24px}
-.roadmap .rm-item:last-child{padding-bottom:0}
-.roadmap .rm-item::before{content:'';position:absolute;left:-30px;top:2px;width:16px;height:16px;border-radius:50%;background:var(--bg2);border:2px solid var(--border)}
-.roadmap .rm-item.done::before{background:var(--green-500);border-color:var(--green-500);box-shadow:0 0 12px var(--green-300)}
-.roadmap .rm-item.active::before{border-color:var(--green-500);background:var(--green-50);box-shadow:0 0 12px var(--green-200)}
-.roadmap .rm-phase{font-size:.6rem;font-weight:600;text-transform:uppercase;letter-spacing:2px;color:var(--green-500);margin-bottom:4px;font-family:'JetBrains Mono',monospace}
-.roadmap .rm-item.pending .rm-phase{color:var(--gray-400)}
-.roadmap .rm-title{font-size:.9rem;font-weight:700;color:var(--gray-800);margin-bottom:4px}
-.roadmap .rm-desc{font-size:.75rem;color:var(--gray-500);line-height:1.6}
-
-/* ── FAQ ── */
-.faq{margin-bottom:48px}
-.faq-item{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);margin-bottom:10px;overflow:hidden;transition:all .25s}
-.faq-item:hover{border-color:var(--border2)}
-.faq-item .q{padding:18px 22px;display:flex;justify-content:space-between;align-items:center;cursor:pointer;font-size:.85rem;font-weight:600;color:var(--gray-700);user-select:none}
-.faq-item .q .chev{width:18px;height:18px;transition:transform .3s;flex-shrink:0;color:var(--green-500)}
-.faq-item .q .chev svg{width:100%;height:100%;fill:currentColor}
-.faq-item.open .q .chev{transform:rotate(180deg)}
-.faq-item .a{max-height:0;overflow:hidden;transition:max-height .3s cubic-bezier(.4,0,.2,1);padding:0 22px}
-.faq-item.open .a{max-height:200px;padding-bottom:18px}
-.faq-item .a p{font-size:.78rem;color:var(--gray-500);line-height:1.7}
-
-/* ── Nav ── */
-nav{background:rgba(11,17,32,.88);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-bottom:1px solid var(--border);padding:0 32px;display:flex;align-items:center;justify-content:space-between;height:56px;position:sticky;top:0;z-index:19}
-nav .logo{display:flex;align-items:center;gap:14px;font-weight:800;font-size:.95rem;color:var(--gray-800);letter-spacing:-.3px;text-decoration:none}
-nav .logo .icon{width:32px;height:32px;background:var(--g1);border-radius:9px;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden}
-nav .logo .icon svg{width:18px;height:18px;fill:#000}
-nav .logo .sep{color:var(--gray-400);font-weight:400}
-nav .stats{display:flex;gap:28px;font-size:.68rem}
-nav .stats .stat{display:flex;align-items:center;gap:7px}
-nav .stats .stat .label{color:var(--gray-400);font-weight:500}
-nav .stats .stat .val{color:var(--gray-700);font-weight:600;font-family:'JetBrains Mono',monospace}
-nav .stats .stat .live{width:7px;height:7px;background:var(--green-500);border-radius:50%;box-shadow:0 0 8px var(--green-500);animation:pulse 2s infinite}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
-
-/* ── Main ── */
-main{max-width:1060px;margin:0 auto;padding:48px 28px;position:relative;z-index:1}
-
-/* ── Section labels ── */
-.section-label{font-size:.62rem;font-weight:600;text-transform:uppercase;letter-spacing:2.5px;color:var(--green-500);margin-bottom:12px;display:flex;align-items:center;gap:10px}
-.section-label::after{content:'';flex:1;height:1px;background:linear-gradient(90deg,var(--border),transparent)}
-
-/* ── Hero ── */
-.hero{margin-bottom:48px;padding:20px 0 8px}
-.hero .eyebrow{font-size:.62rem;font-weight:600;text-transform:uppercase;letter-spacing:3px;color:var(--green-500);margin-bottom:16px;display:flex;align-items:center;gap:12px}
-.hero .eyebrow::before{content:'';width:32px;height:2px;background:var(--g1);border-radius:1px}
-.hero h1{font-family:'Archivo',system-ui,sans-serif;font-size:clamp(3rem,6.5vw,5.25rem);font-weight:900;color:var(--gray-900);line-height:.98;margin-bottom:20px;letter-spacing:-.035em}
-.hero h1 .accent{background:var(--g1);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
-.hero .sub{font-size:1rem;color:var(--gray-500);line-height:1.7;max-width:680px;font-weight:400}
-.hero .hero-ctas{display:flex;gap:12px;margin-top:28px;flex-wrap:wrap}
-.hero .hero-ctas .pill{display:inline-flex;align-items:center;padding:14px 32px;border-radius:var(--radius-pill);font-family:'Inter',sans-serif;font-size:.76rem;font-weight:700;cursor:pointer;text-decoration:none;transition:all .25s cubic-bezier(.4,0,.2,1);letter-spacing:.18em;text-transform:uppercase}
-.hero .hero-ctas .pill:not(.outline){background:var(--g1);color:#000;border:none}
-.hero .hero-ctas .pill:not(.outline):hover{box-shadow:0 0 32px rgba(0,200,5,.35);transform:translateY(-1px)}
-.hero .hero-ctas .pill.outline{background:transparent;border:1.5px solid var(--border2);color:var(--gray-600)}
-.hero .hero-ctas .pill.outline:hover{border-color:var(--gray-500);color:var(--gray-800);background:rgba(255,255,255,.03)}
-.hero .testnet-note{margin-top:18px;color:var(--gray-400);font-size:.72rem;line-height:1.6;max-width:680px}
-
-/* ── Metadata separator bar (RobinFlow style) ── */
-.meta-bar{display:flex;align-items:center;flex-wrap:wrap;gap:14px;margin-top:32px;padding-top:24px;border-top:1px solid var(--border);font-family:'JetBrains Mono',monospace;font-size:.62rem;font-weight:600;text-transform:uppercase;letter-spacing:.16em;color:var(--gray-500)}
-.meta-bar .meta-item{display:inline-flex;align-items:center;gap:8px}
-.meta-bar .meta-item .k{color:var(--gray-400)}
-.meta-bar .meta-item .v{color:var(--gray-800)}
-.meta-bar .sep{color:var(--gray-300);font-weight:400}
-.meta-bar .dot{width:6px;height:6px;border-radius:50%;background:var(--green-500);box-shadow:0 0 6px var(--green-500);animation:pulse 2s infinite}
-
-/* ── Metrics row (x402.org style) ── */
-.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:48px}
-.metric{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:24px;position:relative;overflow:hidden;transition:all .25s cubic-bezier(.4,0,.2,1);cursor:default}
-.metric::before{content:'';position:absolute;top:0;left:0;width:100%;height:2px;background:var(--g1);opacity:0;transition:opacity .25s}
-.metric:hover{border-color:var(--border2);transform:translateY(-2px);box-shadow:var(--shadow-lg)}
-.metric:hover::before{opacity:1}
-.metric .label{font-size:.6rem;font-weight:600;text-transform:uppercase;letter-spacing:1.8px;color:var(--gray-400);margin-bottom:10px}
-.metric .val{font-family:'JetBrains Mono',monospace;font-size:1.4rem;font-weight:700;color:var(--gray-800);display:inline-flex;align-items:baseline}
-.metric .val.green{color:var(--green-500)}
-.metric .icon{width:32px;height:32px;border-radius:8px;background:var(--green-50);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;margin-bottom:12px;color:var(--green-500)}
-@media(max-width:768px){.metrics{grid-template-columns:repeat(2,1fr)}}
-
-/* ── Code showcase ── */
-.code-card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;margin-bottom:40px;transition:all .25s;position:relative}
-.code-card:hover{border-color:var(--border2);box-shadow:var(--shadow-lg)}
-.code-card .header{background:var(--bg2);padding:12px 18px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--border)}
-.code-card .header .traffic{display:flex;gap:6px;margin-right:8px}
-.code-card .header .traffic span{width:10px;height:10px;border-radius:50%}
-.code-card .header .traffic .r{background:#ff5f57;border:1px solid rgba(0,0,0,.2)}
-.code-card .header .traffic .y{background:#ffbd2e;border:1px solid rgba(0,0,0,.2)}
-.code-card .header .traffic .g{background:#28c840;border:1px solid rgba(0,0,0,.2)}
-.code-card .header .title{font-size:.68rem;font-weight:500;color:var(--gray-400);font-family:'JetBrains Mono',monospace}
-.code-card .body{background:#050a16;padding:24px;font-size:.78rem;line-height:1.8;font-family:'JetBrains Mono',monospace;overflow-x:auto}
-.code-card .body .kw{color:var(--green-500);font-weight:600}
-.code-card .body .fn{color:var(--gray-800)}
-.code-card .body .str{color:var(--green-600)}
-.code-card .body .cm{color:var(--gray-400);font-style:italic}
-.code-card .body .num{color:var(--green-500)}
-.code-card .body .line{display:block;white-space:pre}
-.code-card .body .line .indent{display:inline-block;width:16px}
-.code-card .body .line .indent2{display:inline-block;width:32px}
-.code-card .body .line .indent3{display:inline-block;width:48px}
-.code-card .body .hl{background:var(--green-50);border-radius:2px;padding:0 2px}
-
-/* ── Comparison section ── */
-.comparison{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-bottom:48px;position:relative}
-.comparison::before{content:'';position:absolute;left:50%;top:0;width:1px;height:100%;background:linear-gradient(180deg,var(--border),transparent 80%)}
-.comparison .side{padding:24px}
-.comparison .side .label{font-size:.6rem;font-weight:600;text-transform:uppercase;letter-spacing:2px;margin-bottom:20px;display:flex;align-items:center;gap:10px}
-.comparison .side.old .label{color:var(--gray-400)}
-.comparison .side.old .label::before{content:'';width:20px;height:2px;background:var(--gray-400);border-radius:1px}
-.comparison .side.new{padding:24px;background:var(--green-50);border-radius:var(--radius);border:1px solid var(--green-100)}
-.comparison .side.new .label{color:var(--green-500)}
-.comparison .side.new .label::before{content:'';width:20px;height:2px;background:var(--green-500);border-radius:1px}
-.comparison .step{display:flex;gap:14px;padding:14px 0;border-bottom:1px solid var(--border);align-items:flex-start}
-.comparison .step:last-child{border-bottom:none}
-.comparison .step .num{width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:.7rem;font-weight:700;flex-shrink:0;font-family:'JetBrains Mono',monospace}
-.comparison .side.old .step .num{background:var(--bg2);color:var(--gray-400);border:1px solid var(--border)}
-.comparison .side.new .step .num{background:var(--green-50);color:var(--green-500);border:1px solid var(--green-200)}
-.comparison .step .text{font-size:.78rem;line-height:1.6}
-.comparison .step .text strong{color:var(--gray-700);display:block;margin-bottom:2px}
-.comparison .step .text .desc{color:var(--gray-400)}
-.comparison .side.new .step .text strong{color:var(--gray-800)}
-@media(max-width:768px){.comparison{grid-template-columns:1fr;gap:32px}.comparison::before{display:none}}
-
-/* ── Flow pipeline ── */
-.pipeline-wrapper{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:32px 24px;margin-bottom:32px;position:relative;overflow:hidden;transition:all .25s}
-.pipeline-wrapper:hover{border-color:var(--border2);box-shadow:var(--shadow-md)}
-.pipeline-wrapper .section-label{margin-bottom:20px}
-.pipeline{display:grid;grid-template-columns:repeat(4,1fr);gap:0;position:relative;padding:12px 0 0}
-.pipeline::before{content:'';position:absolute;top:44px;left:12.5%;width:75%;height:2px;background:var(--border);z-index:0}
-.pipe-step{position:relative;z-index:1;text-align:center;padding:16px 8px;cursor:default;transition:all .25s}
-.pipe-step:hover{transform:translateY(-2px)}
-.pipe-step .circle{width:52px;height:52px;border-radius:50%;background:var(--bg2);border:2px solid var(--border);display:flex;align-items:center;justify-content:center;margin:0 auto 12px;font-family:'JetBrains Mono',monospace;font-weight:700;font-size:1.15rem;color:var(--gray-400);transition:all .35s cubic-bezier(.4,0,.2,1);position:relative}
-.pipe-step .circle svg{width:20px;height:20px;opacity:0;position:absolute;transition:opacity .35s}
-.pipe-step .circle .num{transition:opacity .35s}
-.pipe-step.active .circle{border-color:var(--green-500);box-shadow:0 0 24px rgba(0,200,5,.25);color:var(--green-500);background:rgba(0,200,5,.08)}
-.pipe-step.active .circle .num{opacity:1}
-.pipe-step.done .circle{border-color:var(--green-500);background:rgba(0,200,5,.15);color:transparent}
-.pipe-step.done .circle .num{opacity:0}
-.pipe-step.done .circle svg{opacity:1;fill:var(--green-500)}
-.pipe-step .label{font-size:.68rem;font-weight:500;color:var(--gray-400);line-height:1.5}
-.pipe-step .label strong{color:var(--gray-700);display:block;font-size:.72rem;margin-bottom:3px;font-weight:600}
-.pipe-step.active .label strong{color:var(--green-500)}
-.pipe-step.done .label strong{color:var(--green-500)}
-@media(max-width:768px){.pipeline{grid-template-columns:repeat(2,1fr);gap:16px}.pipeline::before{display:none}}
-
-/* ── Controls ── */
-.controls-wrapper{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:20px 24px;margin-bottom:24px;transition:all .25s}
-.controls-wrapper:hover{border-color:var(--border2);box-shadow:var(--shadow-md)}
-.controls-row{display:flex;gap:12px;align-items:center}
-.controls-row .input-wrap{flex:1;position:relative}
-.controls-row .input-wrap .prefix{position:absolute;left:16px;top:50%;transform:translateY(-50%);color:var(--gray-400);font-size:.68rem;font-family:'JetBrains Mono',monospace;font-weight:500;pointer-events:none;z-index:2}
-.controls-row input{width:100%;background:var(--bg2);border:1px solid var(--border);color:var(--gray-700);padding:16px 18px 16px 80px;border-radius:var(--radius-sm);font-family:'JetBrains Mono',monospace;font-size:.85rem;outline:none;transition:all .2s}
-.controls-row input:focus{border-color:var(--green-500);box-shadow:0 0 0 4px var(--green-50)}
-.controls-row input::placeholder{color:var(--gray-400);font-size:.8rem}
-.controls-row .btn{background:var(--g1);color:#000;border:none;padding:16px 36px;border-radius:var(--radius-sm);font-family:'Inter',sans-serif;font-weight:700;font-size:.85rem;cursor:pointer;transition:all .25s cubic-bezier(.4,0,.2,1);white-space:nowrap;letter-spacing:.3px;position:relative;overflow:hidden}
-.controls-row .btn::after{content:'';position:absolute;inset:0;background:linear-gradient(135deg,transparent 40%,rgba(255,255,255,.25) 50%,transparent 60%);opacity:0;transition:opacity .3s}
-.controls-row .btn:hover::after{opacity:1}
-.controls-row .btn:hover{box-shadow:0 0 32px rgba(0,200,5,.35),0 4px 16px rgba(0,200,5,.15);transform:translateY(-1px)}
-.controls-row .btn:active{transform:translateY(0)}
-.controls-row .btn:disabled{background:var(--border);color:var(--gray-400);cursor:not-allowed;box-shadow:none;transform:none}
-.controls-row .btn:disabled::after{display:none}
-.controls-row .btn.loading{animation:btnPulse 1.5s infinite}
-@keyframes btnPulse{0%,100%{opacity:1}50%{opacity:.65}}
-
-/* ── Terminal ── */
-.terminal{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;margin-bottom:28px;transition:all .25s}
-.terminal:hover{border-color:var(--border2);box-shadow:var(--shadow-md)}
-.terminal .bar{background:var(--bg2);padding:10px 16px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--border)}
-.terminal .bar .traffic{display:flex;gap:6px;margin-right:8px}
-.terminal .bar .traffic span{width:10px;height:10px;border-radius:50%}
-.terminal .bar .traffic .r{background:#ff5f57;border:1px solid rgba(0,0,0,.2)}
-.terminal .bar .traffic .y{background:#ffbd2e;border:1px solid rgba(0,0,0,.2)}
-.terminal .bar .traffic .g{background:#28c840;border:1px solid rgba(0,0,0,.2)}
-.terminal .bar .title{font-size:.66rem;color:var(--gray-400);margin-left:6px;font-family:'JetBrains Mono',monospace;font-weight:500}
-.terminal .body{padding:18px 22px;min-height:40px;max-height:300px;overflow-y:auto;font-family:'JetBrains Mono',monospace;font-size:.72rem;line-height:2}
-.terminal .body::-webkit-scrollbar{width:4px}.terminal .body::-webkit-scrollbar-track{background:transparent}.terminal .body::-webkit-scrollbar-thumb{background:var(--border);border-radius:2px}
-
-/* ── Log lines ── */
-.log-line{font-family:'JetBrains Mono',monospace;font-size:.72rem;color:var(--gray-400);line-height:2;overflow:hidden;animation:logIn .2s ease-out}
-@keyframes logIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
-.log-line .ts{color:var(--gray-500);margin-right:12px}
-.log-line .prompt{color:var(--green-500)}
-.log-line .err{color:var(--down)}
-.log-line .ok{color:var(--up)}
-.log-line .val{color:var(--green-500)}
-.log-line .hash{color:var(--green-600)}
-.log-line .dim{color:var(--gray-400)}
-
-/* ── THE GATE — literal hoodgate visual ── */
-.gate-stage{position:relative;height:220px;margin:24px 0 28px;border:1px solid var(--border);border-radius:var(--radius);background:radial-gradient(ellipse at 50% 100%,rgba(0,200,5,.08),transparent 60%),var(--panel);overflow:hidden;perspective:1000px}
-.gate-stage .floor{position:absolute;left:0;right:0;bottom:0;height:2px;background:linear-gradient(90deg,transparent,var(--green-500),transparent);opacity:.6}
-.gate-stage .grid-floor{position:absolute;left:0;right:0;bottom:0;height:60px;background-image:linear-gradient(90deg,rgba(0,200,5,.15) 1px,transparent 1px),linear-gradient(0deg,rgba(0,200,5,.15) 1px,transparent 1px);background-size:24px 12px;transform:perspective(300px) rotateX(60deg);transform-origin:bottom;opacity:.4}
-.gate-stage .status-badge{position:absolute;top:14px;left:50%;transform:translateX(-50%);z-index:20;font-family:'JetBrains Mono',monospace;font-size:.62rem;font-weight:700;text-transform:uppercase;letter-spacing:.2em;padding:5px 14px;border-radius:var(--radius-pill);border:1px solid var(--border2);background:rgba(0,0,0,.6);backdrop-filter:blur(6px);color:var(--gray-500);transition:all .3s}
-.gate-stage[data-state="idle"] .status-badge{color:var(--gray-500);border-color:var(--border2)}
-.gate-stage[data-state="idle"] .status-badge::before{content:'🔒 ';margin-right:4px}
-.gate-stage[data-state="scanning"] .status-badge{color:var(--green-500);border-color:var(--green-300);animation:statusBlink 1s infinite}
-.gate-stage[data-state="scanning"] .status-badge::before{content:'⟳ ';margin-right:4px;display:inline-block;animation:spin 1s linear infinite}
-.gate-stage[data-state="open"] .status-badge{color:var(--up);border-color:var(--up);background:rgba(125,255,160,.1);text-shadow:0 0 8px var(--up-glow)}
-.gate-stage[data-state="open"] .status-badge::before{content:'✓ ';margin-right:4px}
-.gate-stage[data-state="denied"] .status-badge{color:var(--down);border-color:var(--down);background:rgba(255,107,107,.1)}
-.gate-stage[data-state="denied"] .status-badge::before{content:'✗ ';margin-right:4px}
-@keyframes statusBlink{0%,100%{opacity:1}50%{opacity:.55}}
-@keyframes spin{to{transform:rotate(360deg)}}
-
-/* Pillars (fixed frame) */
-.gate-stage .pillar{position:absolute;top:20px;bottom:12px;width:8px;background:linear-gradient(180deg,var(--green-600),var(--green-500) 20%,#0a1418 50%,var(--green-500) 80%,var(--green-600));box-shadow:0 0 20px rgba(0,200,5,.3),inset 0 0 4px rgba(0,0,0,.8);border-radius:2px;z-index:5}
-.gate-stage .pillar.left{left:calc(50% - 130px)}
-.gate-stage .pillar.right{right:calc(50% - 130px)}
-.gate-stage .pillar::before{content:'';position:absolute;top:0;left:-4px;right:-4px;height:8px;background:var(--green-500);border-radius:2px;box-shadow:0 0 12px var(--green-500)}
-.gate-stage .pillar::after{content:'';position:absolute;bottom:0;left:-4px;right:-4px;height:8px;background:var(--green-500);border-radius:2px;box-shadow:0 0 12px var(--green-500)}
-
-/* Arch/lintel connecting top of pillars */
-.gate-stage .lintel{position:absolute;top:20px;left:calc(50% - 130px);right:calc(50% - 130px);height:10px;background:linear-gradient(180deg,var(--green-500),var(--green-600));border-radius:2px;box-shadow:0 0 16px rgba(0,200,5,.4);z-index:4}
-.gate-stage .lintel::after{content:'HOODGATE';position:absolute;top:14px;left:50%;transform:translateX(-50%);font-family:'Archivo',sans-serif;font-size:.66rem;font-weight:900;letter-spacing:.35em;color:var(--green-500);text-shadow:0 0 8px rgba(0,200,5,.5);white-space:nowrap}
-
-/* The two panels that open */
-.gate-stage .panels{position:absolute;top:32px;bottom:12px;left:calc(50% - 122px);right:calc(50% - 122px);z-index:3;overflow:hidden;border-radius:2px}
-.gate-stage .panel{position:absolute;top:0;bottom:0;width:50%;background:linear-gradient(180deg,#0d1218,#141b2a 30%,#0f1520 70%,#0d1218);border:1px solid rgba(0,200,5,.2);transition:transform 1.1s cubic-bezier(.7,0,.3,1),border-color .3s,background .3s}
-.gate-stage .panel.left{left:0;border-right:1px solid var(--green-300);background-image:repeating-linear-gradient(45deg,transparent 0 10px,rgba(0,200,5,.03) 10px 11px)}
-.gate-stage .panel.right{right:0;border-left:1px solid var(--green-300);background-image:repeating-linear-gradient(-45deg,transparent 0 10px,rgba(0,200,5,.03) 10px 11px)}
-.gate-stage .panel::before{content:'';position:absolute;top:50%;transform:translateY(-50%);width:10px;height:26px;background:var(--green-500);border-radius:2px;box-shadow:0 0 10px var(--green-500)}
-.gate-stage .panel.left::before{right:6px}
-.gate-stage .panel.right::before{left:6px}
-.gate-stage .panel::after{content:'';position:absolute;inset:12px;border:1px solid rgba(0,200,5,.12);border-radius:2px}
-
-/* State: SCANNING — pulse borders + scanline */
-.gate-stage[data-state="scanning"] .panel{border-color:var(--green-500);animation:panelPulse 1s infinite}
-.gate-stage[data-state="scanning"] .panels::before{content:'';position:absolute;left:0;right:0;height:3px;background:linear-gradient(90deg,transparent,var(--green-500),transparent);box-shadow:0 0 20px var(--green-500);z-index:5;animation:scanBeam 1.4s ease-in-out infinite}
-@keyframes panelPulse{0%,100%{box-shadow:inset 0 0 0 rgba(0,200,5,0)}50%{box-shadow:inset 0 0 20px rgba(0,200,5,.25)}}
-@keyframes scanBeam{0%{top:0;opacity:0}10%{opacity:1}90%{opacity:1}100%{top:100%;opacity:0}}
-
-/* State: OPEN — panels slide apart, light beam pours out */
-.gate-stage[data-state="open"] .panel.left{transform:translateX(-105%);border-color:var(--up)}
-.gate-stage[data-state="open"] .panel.right{transform:translateX(105%);border-color:var(--up)}
-.gate-stage[data-state="open"] .pillar{background:linear-gradient(180deg,var(--up),var(--green-500) 30%,#0a1418 50%,var(--green-500) 70%,var(--up));box-shadow:0 0 30px var(--up-glow),inset 0 0 4px rgba(0,0,0,.8)}
-.gate-stage[data-state="open"] .lintel{background:linear-gradient(180deg,var(--up),var(--green-500));box-shadow:0 0 24px var(--up-glow)}
-.gate-stage[data-state="open"] .lintel::after{color:var(--up);text-shadow:0 0 12px var(--up-glow)}
-.gate-stage[data-state="open"]::before{content:'';position:absolute;left:50%;top:32px;bottom:12px;width:2px;transform:translateX(-50%);background:linear-gradient(180deg,var(--up),transparent);box-shadow:0 0 40px 12px var(--up-glow);z-index:2;animation:beamPour .8s ease-out}
-@keyframes beamPour{from{opacity:0;transform:translateX(-50%) scaleY(0)}to{opacity:1;transform:translateX(-50%) scaleY(1)}}
-
-/* State: DENIED — panels shake, glow red */
-.gate-stage[data-state="denied"] .panel{border-color:var(--down);animation:panelShake .5s}
-.gate-stage[data-state="denied"] .pillar{background:linear-gradient(180deg,var(--down),#4a1010 50%,var(--down));box-shadow:0 0 20px var(--down-glow)}
-.gate-stage[data-state="denied"] .lintel{background:var(--down);box-shadow:0 0 16px var(--down-glow)}
-.gate-stage[data-state="denied"] .lintel::after{color:var(--down);content:'DENIED';letter-spacing:.5em}
-@keyframes panelShake{0%,100%{transform:translateX(0)}20%{transform:translateX(-4px)}40%{transform:translateX(4px)}60%{transform:translateX(-3px)}80%{transform:translateX(3px)}}
-
-/* Spark burst — emitted from gate center on open */
-.gate-stage .sparks{position:absolute;left:50%;top:50%;width:0;height:0;z-index:8;pointer-events:none}
-.gate-stage .spark{position:absolute;left:0;top:0;width:4px;height:4px;border-radius:50%;background:var(--up);box-shadow:0 0 8px var(--up),0 0 16px var(--up-glow);opacity:0;transform:translate(-50%,-50%)}
-.gate-stage[data-state="open"] .spark{animation:sparkFly .95s cubic-bezier(.15,.85,.3,1) forwards}
-.gate-stage[data-state="open"] .spark:nth-child(1){--tx:110px;--ty:-40px;animation-delay:0s}
-.gate-stage[data-state="open"] .spark:nth-child(2){--tx:-110px;--ty:-40px;animation-delay:.02s}
-.gate-stage[data-state="open"] .spark:nth-child(3){--tx:130px;--ty:20px;animation-delay:.05s;background:var(--green-500)}
-.gate-stage[data-state="open"] .spark:nth-child(4){--tx:-130px;--ty:20px;animation-delay:.05s;background:var(--green-500)}
-.gate-stage[data-state="open"] .spark:nth-child(5){--tx:80px;--ty:-70px;animation-delay:.08s}
-.gate-stage[data-state="open"] .spark:nth-child(6){--tx:-80px;--ty:-70px;animation-delay:.08s}
-.gate-stage[data-state="open"] .spark:nth-child(7){--tx:60px;--ty:60px;animation-delay:.11s;background:var(--green-300)}
-.gate-stage[data-state="open"] .spark:nth-child(8){--tx:-60px;--ty:60px;animation-delay:.11s;background:var(--green-300)}
-.gate-stage[data-state="open"] .spark:nth-child(9){--tx:150px;--ty:-10px;animation-delay:.14s}
-.gate-stage[data-state="open"] .spark:nth-child(10){--tx:-150px;--ty:-10px;animation-delay:.14s}
-.gate-stage[data-state="open"] .spark:nth-child(11){--tx:40px;--ty:-85px;animation-delay:.17s;background:#fff}
-.gate-stage[data-state="open"] .spark:nth-child(12){--tx:-40px;--ty:-85px;animation-delay:.17s;background:#fff}
-@keyframes sparkFly{0%{opacity:0;transform:translate(-50%,-50%) scale(.4)}15%{opacity:1;transform:translate(-50%,-50%) scale(1.2)}100%{opacity:0;transform:translate(calc(-50% + var(--tx)),calc(-50% + var(--ty))) scale(.2)}}
-
-/* Concentric ring pulse on open — energy discharge */
-.gate-stage[data-state="open"] .sparks::before,
-.gate-stage[data-state="open"] .sparks::after{content:'';position:absolute;left:0;top:0;width:20px;height:20px;border:2px solid var(--up);border-radius:50%;transform:translate(-50%,-50%);opacity:0;animation:ringPulse 1.1s cubic-bezier(.15,.75,.3,1) forwards}
-.gate-stage[data-state="open"] .sparks::after{animation-delay:.15s;border-color:var(--green-500)}
-@keyframes ringPulse{0%{opacity:0;width:20px;height:20px}20%{opacity:.8}100%{opacity:0;width:260px;height:260px;border-width:1px}}
-
-/* Result cards ── */
-.result{display:none;opacity:0;transform:translateY(12px);transition:all .45s cubic-bezier(.4,0,.2,1)}
-.result.show{display:block;opacity:1;transform:translateY(0)}
-.result-grid{display:grid;grid-template-columns:1.2fr 1fr;gap:20px;margin-bottom:24px}
-@media(max-width:768px){.result-grid{grid-template-columns:1fr}}
-
-/* ── Weather card ── */
-.weather-card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:32px;position:relative;overflow:hidden;transition:all .25s}
-.weather-card:hover{border-color:var(--border2);box-shadow:var(--shadow-lg)}
-.weather-card::before{content:'';position:absolute;top:0;left:0;width:100%;height:3px;background:var(--g1)}
-.weather-card .loc{font-size:.65rem;font-weight:600;text-transform:uppercase;letter-spacing:2.5px;color:var(--green-500);margin-bottom:8px;display:flex;align-items:center;gap:8px}
-.weather-card .loc svg{width:14px;height:14px;fill:var(--green-500)}
-.weather-card .temp{font-family:'Playfair Display',Georgia,serif;font-size:5rem;font-weight:700;color:var(--gray-900);line-height:1;margin-bottom:4px;letter-spacing:-2px}
-.weather-card .temp sup{font-size:2rem;font-weight:400;color:var(--gray-400)}
-.weather-card .desc{font-size:.85rem;color:var(--gray-500);margin-bottom:20px}
-.weather-card .details{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.weather-card .detail{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 16px;font-size:.68rem;transition:all .2s}
-.weather-card .detail:hover{border-color:var(--border2)}
-.weather-card .detail .k{color:var(--gray-400);font-weight:500;margin-bottom:3px;font-size:.62rem;text-transform:uppercase;letter-spacing:1px}
-.weather-card .detail .v{color:var(--gray-700);font-weight:600;font-family:'JetBrains Mono',monospace;font-size:.78rem}
-
-/* ── Settlement card ── */
-.settlement-card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;transition:all .25s}
-.settlement-card:hover{border-color:var(--border2);box-shadow:var(--shadow-lg)}
-.settlement-card .header{background:var(--bg2);padding:12px 18px;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--border)}
-.settlement-card .header .icon{color:var(--green-500);font-size:.9rem;display:flex;align-items:center}
-.settlement-card .header .icon svg{width:16px;height:16px;fill:var(--green-500)}
-.settlement-card .header .title{font-size:.66rem;font-weight:600;color:var(--gray-700);font-family:'JetBrains Mono',monospace;letter-spacing:.5px}
-.settlement-card .body{padding:20px;display:flex;flex-direction:column;gap:0}
-.settlement-card .row{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border);font-size:.68rem}
-.settlement-card .row:last-child{border-bottom:none}
-.settlement-card .row .k{color:var(--gray-400);font-weight:500;min-width:80px;font-size:.62rem;text-transform:uppercase;letter-spacing:1px}
-.settlement-card .row .v{color:var(--gray-700);font-family:'JetBrains Mono',monospace;font-size:.66rem;word-break:break-all;text-align:right}
-.settlement-card .row .v.green{color:var(--green-500)}
-.settlement-card .row .v a{color:var(--green-500);text-decoration:none;transition:color .2s}
-.settlement-card .row .v a:hover{color:var(--green-600);text-decoration:underline}
-
-/* ── Trusted by / partners ── */
-.trusted-by{text-align:center;margin-bottom:48px;padding:32px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border)}
-.trusted-by .label{font-size:.6rem;font-weight:600;text-transform:uppercase;letter-spacing:2.5px;color:var(--gray-400);margin-bottom:24px}
-.trusted-by .logos{display:flex;justify-content:center;gap:28px;flex-wrap:wrap;align-items:center}
-.trusted-by .logos .logo-item{height:28px;color:var(--gray-500)!important;opacity:1;transition:color .3s;cursor:default}
-.trusted-by .logos .logo-item:hover{color:var(--gray-700)!important}
-
-/* ── Pricing card ── */
-.pricing-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px;margin-bottom:40px}
-.pricing-card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:28px;text-align:center;transition:all .25s;position:relative;overflow:hidden}
-.pricing-card:hover{border-color:var(--border2);transform:translateY(-2px);box-shadow:var(--shadow-lg)}
-.pricing-card.featured{border-color:var(--green-500);background:linear-gradient(180deg,var(--green-50),transparent)}
-.pricing-card.featured::before{content:'ACTIVE DEMO';position:absolute;top:12px;right:12px;background:var(--green-500);color:#000;font-size:.55rem;font-weight:700;padding:3px 10px;border-radius:var(--radius-pill);letter-spacing:1px}
-.pricing-card .name{font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:2px;color:var(--gray-400);margin-bottom:8px}
-.pricing-card .price{font-family:'Playfair Display',Georgia,serif;font-size:2.2rem;font-weight:700;color:var(--gray-900);margin-bottom:4px}
-.pricing-card .price .unit{font-size:.9rem;color:var(--gray-400);font-weight:400}
-.pricing-card .desc{font-size:.75rem;color:var(--gray-400);margin-bottom:16px;line-height:1.5}
-.pricing-card .feats{list-style:none;padding:0;margin:0 0 20px;text-align:left}
-.pricing-card .feats li{font-size:.72rem;color:var(--gray-500);padding:7px 0;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--border)}
-.pricing-card .feats li:last-child{border-bottom:none}
-.pricing-card .feats li .check{width:16px;height:16px;border-radius:50%;background:var(--green-50);display:flex;align-items:center;justify-content:center;flex-shrink:0}
-.pricing-card .feats li .check svg{width:8px;height:8px;fill:var(--green-500)}
-.pricing-card .btn{display:inline-block;padding:12px 32px;border-radius:var(--radius-sm);font-size:.78rem;font-weight:600;text-decoration:none;transition:all .2s}
-.pricing-card .btn.outline{background:transparent;border:1px solid var(--border);color:var(--gray-600)}
-.pricing-card .btn.outline:hover{border-color:var(--border2);color:var(--gray-800)}
-.pricing-card .btn.primary{background:var(--g1);color:#000;border:none;font-weight:700}
-.pricing-card .btn.primary:hover{box-shadow:0 0 24px rgba(0,200,5,.3);transform:translateY(-1px)}
-.pricing-row.single{grid-template-columns:minmax(0,520px);justify-content:center}
-@media(max-width:768px){.pricing-row{grid-template-columns:1fr}}
-
-/* ── Footer ── */
-footer{border-top:1px solid var(--border);padding:40px 32px 32px;position:relative;z-index:1}
-footer .inner{max-width:1060px;margin:0 auto;display:grid;grid-template-columns:2fr 1fr 1fr 1fr;gap:32px}
-@media(max-width:768px){footer .inner{grid-template-columns:1fr 1fr;gap:24px}}
-footer .col .brand{font-size:1rem;font-weight:800;color:var(--gray-700);margin-bottom:8px;display:flex;align-items:center;gap:8px}
-footer .col .brand .icon{width:24px;height:24px;background:var(--g1);border-radius:6px;display:flex;align-items:center;justify-content:center}
-footer .col .brand .icon svg{width:14px;height:14px;fill:#000}
-footer .col .about{font-size:.7rem;color:var(--gray-400);line-height:1.7;max-width:260px}
-footer .col h2{font-size:.62rem;font-weight:600;text-transform:uppercase;letter-spacing:2px;color:var(--gray-400);margin-bottom:14px}
-footer .col a{display:block;min-height:28px;font-size:.72rem;line-height:20px;color:var(--gray-500);text-decoration:none;padding:4px 0;transition:color .2s}
-footer .col a:hover{color:var(--gray-700)}
-footer .bottom{max-width:1060px;margin:28px auto 0;padding-top:20px;border-top:1px solid var(--border);text-align:center;font-size:.62rem;color:var(--gray-400);letter-spacing:.5px}
-footer .bottom strong{color:var(--green-500)}
-
-/* ── Accessibility + responsive polish ── */
-.cc-copy{font:inherit}
-.faq-item .q{width:100%;border:0;background:transparent;text-align:left;font-family:inherit}
-:focus-visible{outline:2px solid var(--green-500);outline-offset:3px}
-@media(max-width:768px){
-  .topbar{padding:8px 18px;line-height:1.45;text-align:left}
-  .topbar a{display:inline-block;margin-left:0;margin-top:3px}
-  nav{padding:0 16px;height:52px}
-  nav .stats{display:none}
-  nav .logo{gap:9px}
-  nav .logo .sep,nav .logo .tagline{display:none}
-  main{padding:36px 18px}
-  .hero{padding-top:8px;margin-bottom:36px}
-  .hero h1{font-size:clamp(2.7rem,14vw,4rem)}
-  .hero .sub{font-size:.92rem}
-  .hero .testnet-note{color:var(--gray-500)}
-  .hero .hero-ctas{display:grid;grid-template-columns:1fr}
-  .hero .hero-ctas .pill{justify-content:center;width:100%}
-  .meta-bar{gap:10px}
-  .contract-chip{min-width:0;width:100%;flex-basis:100%;padding-left:13px}
-  .contract-chip .cc-addr{font-size:.62rem}
-  .controls-row{flex-direction:column;align-items:stretch}
-  .controls-row .btn{width:100%}
-  .gate-stage{height:200px}
-  footer{padding-left:18px;padding-right:18px}
-}
-@media(max-width:480px){
-  .metrics{grid-template-columns:1fr 1fr;gap:10px}
-  .metric{padding:18px 16px}
-  .metric .val{font-size:1.05rem}
-  .feature-card{padding:22px}
-  footer .inner{grid-template-columns:1fr}
-}
-@media(prefers-reduced-motion:reduce){
-  html{scroll-behavior:auto}
-  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
-}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Run a real x402 v2 payment on Robinhood Chain testnet: mint MockUSDG, sign an EIP-3009 authorization, settle on-chain, and receive live weather data.">
+  <meta name="theme-color" content="#070b12">
+  <meta property="og:title" content="hoodgate · x402 testnet demo">
+  <meta property="og:description" content="A working HTTP 402 payment flow with browser-wallet signing and on-chain settlement.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://hoodgate.net/">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2300c805'/%3E%3Cpath d='M9 27s16-10 18-21c0 0-2-3-4-3s-4 3-7 8S8 24 7 26s1 3 2 1Z' fill='%23070b12'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/site.css?v=20260720-1">
+  <title>hoodgate · x402 testnet demo</title>
 </head>
-<body>
+<body data-asset="${asset}" data-payee="${payee}">
+  <a class="skip-link" href="#demo">Skip to live demo</a>
+  <div class="notice"><strong>PUBLIC TESTNET</strong><span>Real signatures and settlement. MockUSDG has no monetary value.</span><a href="https://explorer.testnet.chain.robinhood.com" target="_blank" rel="noopener noreferrer">Explorer</a></div>
+  <nav aria-label="Main navigation">
+    <a class="brand" href="/" aria-label="hoodgate home"><span class="brand-mark" aria-hidden="true">H</span><span>hoodgate</span></a>
+    <div class="nav-facts" aria-label="Demo facts"><span>RH Testnet</span><span>Chain 46630</span><span>0.5 MockUSDG</span></div>
+    <a class="nav-link" href="https://github.com/peaceofheaven777/x402" target="_blank" rel="noopener noreferrer">Source</a>
+  </nav>
 
-<div class="grid-bg"></div>
-
-<!-- Honest deployment status -->
-<div class="topbar"><strong>PUBLIC TESTNET DEMO</strong> · Real signatures and on-chain settlement · MockUSDG has no monetary value <a href="https://explorer.testnet.chain.robinhood.com" target="_blank" rel="noopener">Open explorer ↗</a></div>
-
-<!-- Nav -->
-<nav>
-  <a class="logo" href="/"><div class="icon"><svg viewBox="0 0 32 32" fill="none"><path d="M10 30C10 30 28 18 30 6C30 6 28 2 26 2C24 2 22 4 18 10C14 16 8 24 6 28C4 30 6 32 8 30C8 30 9 30 10 30Z" fill="currentColor"/><path d="M26 2L12 20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M14 14L20 8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M10 22L16 16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M18 6L22 10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></div>hoodgate <span class="sep">·</span> <span class="tagline" style="font-weight:500;color:var(--gray-400);font-size:.8rem">x402 testnet demo</span></a>
-  <div class="stats">
-    <div class="stat"><span class="live"></span><span class="label">Network</span><span class="val">RH Testnet</span></div>
-    <div class="stat"><span class="label">Chain ID</span><span class="val">46630</span></div>
-    <div class="stat"><span class="label">Price</span><span class="val green">0.5 USDG</span></div>
-    <div class="stat"><span class="label">Token</span><span class="val">USDG</span></div>
-  </div>
-</nav>
-
-<!-- Main -->
-<main>
-
-  <!-- Hero -->
-  <div class="hero">
-    <div class="live-badge" style="margin-bottom:18px"><span class="pulse"></span>Working testnet demo</div>
-    <div class="eyebrow">HTTP 402 · EIP-3009 · EIP-712</div>
-    <h1>Pay USDG.<br><span class="accent">Get data.</span></h1>
-    <p class="sub">Run the complete x402 flow in your browser: request weather data, sign a 0.5 MockUSDG authorization, settle it on Robinhood Chain testnet, and receive the response. No API key or subscription.</p>
-      <div class="hero-ctas">
-        <a class="btn pill" href="#demo">Run the live demo</a>
-        <a class="btn pill outline" href="https://github.com/peaceofheaven777/x402" target="_blank" rel="noopener">View source ↗</a>
+  <main>
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow">HTTP 402 · EIP-3009 · EIP-712</p>
+        <h1 id="hero-title">Pay per request.<br><span>Get real data.</span></h1>
+        <p class="hero-lede">Experience the complete x402 v2 flow in your browser. Mint free test tokens, authorize exactly 0.5 MockUSDG, and inspect the on-chain settlement.</p>
+        <div class="hero-actions"><a class="button primary" href="#demo">Run live demo</a><a class="button secondary" href="#protocol">View protocol</a></div>
+        <p class="assurance">The page never asks for or stores a private key. Your wallet signs one fixed-purpose authorization; the facilitator pays settlement gas.</p>
       </div>
-      <p class="testnet-note">You will be asked to connect a browser wallet and sign one EIP-3009 authorization. This demo never asks for or stores a private key.</p>
-      <div class="meta-bar">
-        <span class="meta-item"><span class="dot"></span><span class="v">ROBINHOOD TESTNET</span></span>
-        <span class="sep">·</span>
-        <span class="meta-item"><span class="k">CHAIN ID</span><span class="v">46630</span></span>
-        <span class="sep">·</span>
-        <span class="meta-item"><span class="k">TOLL</span><span class="v">0.5 USDG</span></span>
-        <span class="sep">·</span>
-        <span class="meta-item"><span class="k">SETTLE</span><span class="v">EIP-3009</span></span>
-        <span class="sep">·</span>
-        <span class="meta-item"><span class="v">NO API KEYS</span></span>
-      </div>
-    </div>
+      <aside class="hero-proof" aria-label="Live deployment facts">
+        <div class="proof-status"><span class="status-dot" aria-hidden="true"></span><strong>LIVE TESTNET DEMO</strong></div>
+        <dl>
+          <div><dt>Protocol</dt><dd>x402 v2</dd></div>
+          <div><dt>Network</dt><dd>eip155:46630</dd></div>
+          <div><dt>Asset</dt><dd>MockUSDG</dd></div>
+          <div><dt>Settlement</dt><dd>On-chain</dd></div>
+        </dl>
+        <a href="https://explorer.testnet.chain.robinhood.com/address/${asset}" target="_blank" rel="noopener noreferrer">Inspect token contract</a>
+      </aside>
+    </section>
 
-  <!-- Contract bar -->
-  <div class="contract-bar">
-    <div class="contract-chip">
-      <span class="cc-label">Network</span>
-      <span class="cc-addr">Robinhood Chain Testnet · Chain ID 46630</span>
-    </div>
-    <div class="contract-chip">
-      <span class="cc-label">MockUSDG (Testnet)</span>
-      <span class="cc-addr">0xdDC7e17D6c06F8c5126b65fc9164481D87e6edE4</span>
-      <button class="cc-copy" type="button" aria-label="Copy MockUSDG contract address" onclick="copyAddr(this,'0xdDC7e17D6c06F8c5126b65fc9164481D87e6edE4')"><svg viewBox="0 0 24 24"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg></button>
-    </div>
-  </div>
+    <section class="demo-shell" id="demo" aria-labelledby="demo-title">
+      <div class="section-heading">
+        <div><p class="eyebrow">Live payment lab</p><h2 id="demo-title">Ready your wallet, then open the gate</h2></div>
+        <span class="testnet-pill">No real funds</span>
+      </div>
 
-  <!-- Verifiable demo facts -->
-  <div class="section-label">Live demo facts</div>
-  <div class="metrics">
-    <div class="metric"><div class="label">Protocol</div><div class="val green">x402 v2</div></div>
-    <div class="metric"><div class="label">Network</div><div class="val">eip155:46630</div></div>
-    <div class="metric"><div class="label">Demo toll</div><div class="val">0.5 MockUSDG</div></div>
-    <div class="metric"><div class="label">Settlement</div><div class="val">On-chain</div></div>
-  </div>
+      <div class="readiness" aria-label="Wallet readiness">
+        <article class="readiness-card" id="wallet-card" data-state="pending">
+          <span class="step-index">01</span><div><h3>Connect wallet</h3><p id="wallet-detail">No wallet connected</p></div>
+          <button class="small-button" id="connect-wallet" type="button">Connect</button>
+        </article>
+        <article class="readiness-card" id="network-card" data-state="pending">
+          <span class="step-index">02</span><div><h3>Testnet network</h3><p id="network-detail">Robinhood Chain · 46630</p></div>
+          <button class="small-button" id="switch-network" type="button" disabled>Switch</button>
+        </article>
+        <article class="readiness-card" id="token-card" data-state="pending">
+          <span class="step-index">03</span><div><h3>MockUSDG balance</h3><p id="token-detail">Connect to check balance</p></div>
+          <button class="small-button" id="mint-token" type="button" disabled>Mint 10</button>
+        </article>
+      </div>
+      <p class="mint-note">Minting free MockUSDG is an on-chain setup transaction and needs a small amount of test ETH. <a href="https://faucet.testnet.chain.robinhood.com" target="_blank" rel="noopener noreferrer">Get test ETH from the official faucet</a>. The x402 payment itself is gasless for you.</p>
 
-  <!-- Feature grid -->
-  <div class="section-label">Built for Developers</div>
-  <div class="feature-grid">
-    <div class="feature-card">
-      <div class="fc-icon"><svg viewBox="0 0 24 24"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg></div>
-      <h2>Instant Settlement</h2>
-      <p>Payments settle on Robinhood Chain in seconds via EIP-3009 transferWithAuthorization. No waiting, no escrow.</p>
-    </div>
-    <div class="feature-card">
-      <div class="fc-icon"><svg viewBox="0 0 24 24"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/></svg></div>
-      <h2>No Gas Fees</h2>
-      <p>Users sign an off-chain authorization. The facilitator pays gas and settles on-chain. Your users never touch ETH.</p>
-    </div>
-    <div class="feature-card">
-      <div class="fc-icon"><svg viewBox="0 0 24 24"><path d="M20 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4v-6h16v6zm0-10H4V6h16v2z"/></svg></div>
-      <h2>No API Keys</h2>
-      <p>Forget signups, credentials, and monthly plans. Pay per request with USDG. The payment IS your authentication.</p>
-    </div>
-    <div class="feature-card">
-      <div class="fc-icon"><svg viewBox="0 0 24 24"><path d="M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"/></svg></div>
-      <h2>Server-Owned Terms</h2>
-      <p>The resource server owns the amount, asset, payee, network, and URL. Payer-controlled payment terms are rejected.</p>
-    </div>
-    <div class="feature-card">
-      <div class="fc-icon"><svg viewBox="0 0 24 24"><path d="M11 15h2v2h-2zm0-8h2v6h-2zm.99-5C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z"/></svg></div>
-      <h2>Open Standard</h2>
-      <p>Built on the x402 v2 protocol and standard EIP-712/EIP-3009 signatures. Inspect the wire format and source yourself.</p>
-    </div>
-    <div class="feature-card">
-      <div class="fc-icon"><svg viewBox="0 0 24 24"><path d="M3.5 18.49l6-6.01 4 4L22 6.92l-1.41-1.41-7.09 7.97-4-4L2 16.99z"/></svg></div>
-      <h2>Wallet-Native</h2>
-      <p>The browser wallet signs the authorization. No private key is embedded in the page, submitted to the API, or stored by hoodgate.</p>
-    </div>
-  </div>
+      <form id="payment-form" novalidate>
+        <label for="city">City for live weather data</label>
+        <div class="payment-row"><input id="city" name="city" value="Jakarta" maxlength="64" autocomplete="off" inputmode="text" aria-describedby="city-help"><button class="button primary" id="fetch" type="submit">Execute 0.5 MockUSDG payment</button></div>
+        <p id="city-help">Try Jakarta, São Paulo, München, or 東京.</p>
+      </form>
 
-  <!-- Comparison: The Old Way vs hoodgate -->
-  <div class="section-label">Why hoodgate</div>
-  <div class="comparison">
-    <div class="side old">
-      <div class="label">The Old Way</div>
-      <div class="step">
-        <div class="num">1</div>
-        <div class="text"><strong>Sign up for an API key</strong><div class="desc">Create account, wait for approval, manage credentials</div></div>
+      <div class="signing-summary" id="signing-summary" hidden>
+        <h3>Wallet signature request</h3>
+        <dl><div><dt>Amount</dt><dd>0.5 MockUSDG</dd></div><div><dt>Network</dt><dd>Robinhood Chain Testnet</dd></div><div><dt>Recipient</dt><dd id="summary-payee"></dd></div><div><dt>Gas</dt><dd>Facilitator sponsored</dd></div></dl>
       </div>
-      <div class="step">
-        <div class="num">2</div>
-        <div class="text"><strong>Subscribe monthly</strong><div class="desc">Pay $20-200/mo even if you only need 1 request</div></div>
-      </div>
-      <div class="step">
-        <div class="num">3</div>
-        <div class="text"><strong>Manage billing</strong><div class="desc">Track usage, upgrade plans, cancel subscriptions</div></div>
-      </div>
-      <div class="step">
-        <div class="num">4</div>
-        <div class="text"><strong>Get data (finally)</strong><div class="desc">After all that, you get access to a single API</div></div>
-      </div>
-    </div>
-    <div class="side new">
-      <div class="label">With hoodgate</div>
-      <div class="step">
-        <div class="num">1</div>
-        <div class="text"><strong>Send a request</strong><div class="desc">HTTP POST to any hoodgate-protected endpoint</div></div>
-      </div>
-      <div class="step">
-        <div class="num">2</div>
-        <div class="text"><strong>Sign + pay 0.5 USDG</strong><div class="desc">EIP-3009 authorization, one click, no gas fees</div></div>
-      </div>
-      <div class="step">
-        <div class="num">3</div>
-        <div class="text"><strong>Get data</strong><div class="desc">200 OK with real weather data, settled on-chain</div></div>
-      </div>
-    </div>
-  </div>
 
-  <!-- Wire-level showcase: only shipped behavior -->
-  <div class="section-label">Wire protocol</div>
-  <div class="code-card">
-    <div class="header">
-      <div class="traffic"><span class="r"></span><span class="y"></span><span class="g"></span></div>
-      <span class="title">The endpoint answers with canonical x402 v2 payment terms</span>
-    </div>
-    <div class="body">
-      <span class="line"><span class="prompt">$</span> curl -i -X POST https://hoodgate.net/weather \</span>
-      <span class="line"><span class="indent"></span>-H <span class="str">"content-type: application/json"</span> \</span>
-      <span class="line"><span class="indent"></span>-d <span class="str">'{"city":"Jakarta"}'</span></span>
-      <span class="line">&nbsp;</span>
-      <span class="line"><span class="kw">HTTP/2 402</span></span>
-      <span class="line"><span class="fn">payment-required:</span> <span class="cm">&lt;base64 x402 v2 challenge&gt;</span></span>
-      <span class="line"><span class="fn">amount:</span> <span class="str">"500000"</span> <span class="cm">// 0.5 MockUSDG</span></span>
-      <span class="line"><span class="fn">network:</span> <span class="str">"eip155:46630"</span></span>
-    </div>
-  </div>
+      <ol class="pipeline" aria-label="Payment progress">
+        <li id="s1"><span>1</span><strong>402 challenge</strong><small>Server terms</small></li>
+        <li id="s2"><span>2</span><strong>Sign</strong><small>Wallet authorization</small></li>
+        <li id="s3"><span>3</span><strong>Settle</strong><small>On-chain transfer</small></li>
+        <li id="s4"><span>4</span><strong>Deliver</strong><small>Weather response</small></li>
+      </ol>
 
-  <!-- Flow pipeline -->
-  <div class="pipeline-wrapper" id="how-it-works">
-    <div class="section-label">How It Works</div>
-    <div class="pipeline" id="flow">
-      <div class="pipe-step" id="s1">
-        <div class="circle"><span class="num">1</span><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg></div>
-        <div class="label"><strong>402 Challenge</strong>Server demands<br>0.5 USDG</div>
-      </div>
-      <div class="pipe-step" id="s2">
-        <div class="circle"><span class="num">2</span><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg></div>
-        <div class="label"><strong>EIP-3009 Sign</strong>Browser signs<br>authorization</div>
-      </div>
-      <div class="pipe-step" id="s3">
-        <div class="circle"><span class="num">3</span><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg></div>
-        <div class="label"><strong>Verify + Settle</strong>Facilitator verifies<br>+ settles on-chain</div>
-      </div>
-      <div class="pipe-step" id="s4">
-        <div class="circle"><span class="num">4</span><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg></div>
-        <div class="label"><strong>200 OK</strong>Weather data<br>delivered</div>
-      </div>
-    </div>
-  </div>
+      <div class="gate" id="gate" data-state="idle" aria-hidden="true"><div class="gate-label" id="gate-status">GATE LOCKED</div><div class="gate-door left"></div><div class="gate-door right"></div></div>
 
-  <!-- Controls -->
-  <div class="controls-wrapper" id="demo">
-    <div class="section-label" style="margin-bottom:16px">Run the testnet flow</div>
-    <div class="controls-row">
-      <div class="input-wrap"><span class="prefix">$ city=</span><input id="city" placeholder="Tokyo, London, Jakarta..." value="Jakarta"></div>
-      <button class="btn" id="fetch">▶ Execute Payment</button>
-    </div>
-  </div>
+      <div class="status-panel" id="status-panel" role="status" aria-live="polite" aria-atomic="true"><strong id="status-title">Ready</strong><p id="status-message">Connect your wallet to begin.</p></div>
+      <div class="terminal" aria-label="Payment event log"><div class="terminal-head"><span>hoodgate runtime</span><button id="clear-log" type="button">Clear</button></div><div class="terminal-body" id="term" role="log" aria-live="polite" aria-relevant="additions"><p><span>[READY]</span> Testnet demo initialized.</p></div></div>
 
-  <!-- THE GATE -->
-  <div class="gate-stage" id="gate" data-state="idle">
-    <div class="grid-floor"></div>
-    <div class="status-badge" id="gate-status">GATE LOCKED</div>
-    <div class="lintel"></div>
-    <div class="pillar left"></div>
-    <div class="pillar right"></div>
-    <div class="panels">
-      <div class="panel left"></div>
-      <div class="panel right"></div>
-    </div>
-    <div class="sparks" id="gate-sparks">
-      <div class="spark"></div><div class="spark"></div><div class="spark"></div><div class="spark"></div>
-      <div class="spark"></div><div class="spark"></div><div class="spark"></div><div class="spark"></div>
-      <div class="spark"></div><div class="spark"></div><div class="spark"></div><div class="spark"></div>
-    </div>
-    <div class="floor"></div>
-  </div>
-
-  <!-- Terminal -->
-  <div class="terminal">
-    <div class="bar">
-      <div class="traffic"><span class="r"></span><span class="y"></span><span class="g"></span></div>
-      <span class="title">hoodgate — EIP-3009 authorization flow</span>
-    </div>
-    <div class="body" id="term">
-      <div class="log-line"><span class="ts">[READY]</span><span class="prompt">$</span> hoodgate testnet demo initialized.</div>
-      <div class="log-line"><span class="ts">[TOKEN]</span><span class="prompt">$</span> MockUSDG @ <span class="hash">0xdDC7...edE4</span> · Chain ID <span class="val">46630</span></div>
-      <div class="log-line"><span class="ts">[NEXT]</span><span class="prompt">$</span> Enter a city. Runtime status will appear here after each real request.</div>
-    </div>
-  </div>
-
-  <!-- Result -->
-  <div class="result" id="result">
-    <div class="result-grid">
-      <div class="weather-card">
-        <div class="loc">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/></svg>
-          <span id="r-loc"></span>
+      <section class="result" id="result" hidden tabindex="-1" aria-labelledby="result-title">
+        <div class="result-header"><div><p class="eyebrow">Access granted</p><h3 id="result-title">Weather delivered after settlement</h3></div><button class="small-button" id="reset-demo" type="button">Try another city</button></div>
+        <div class="result-grid">
+          <article class="weather-card"><p class="location" id="r-loc"></p><p class="temperature"><span id="r-temp"></span><sup>°F</sup></p><p class="condition" id="r-desc"></p><dl><div><dt>Humidity</dt><dd id="r-hum"></dd></div><div><dt>Wind</dt><dd id="r-wind"></dd></div><div><dt>Feels like</dt><dd id="r-feels"></dd></div><div><dt>Source</dt><dd id="r-src"></dd></div></dl></article>
+          <article class="settlement-card" id="tx-card"><h4>ON-CHAIN SETTLEMENT</h4><dl><div><dt>Transaction</dt><dd><a id="r-tx-link" target="_blank" rel="noopener noreferrer"><span id="r-tx"></span></a></dd></div><div><dt>From</dt><dd id="r-from"></dd></div><div><dt>To</dt><dd id="r-to"></dd></div><div><dt>Amount</dt><dd id="r-amt"></dd></div><div><dt>Network</dt><dd id="r-net"></dd></div></dl></article>
         </div>
-        <div class="temp" id="r-temp"></div>
-        <div class="desc" id="r-desc"></div>
-        <div class="details">
-          <div class="detail"><div class="k">Humidity</div><div class="v" id="r-hum"></div></div>
-          <div class="detail"><div class="k">Wind</div><div class="v" id="r-wind"></div></div>
-          <div class="detail"><div class="k">Feels Like</div><div class="v" id="r-feels"></div></div>
-          <div class="detail"><div class="k">Source</div><div class="v" id="r-src"></div></div>
-        </div>
+      </section>
+    </section>
+
+    <section class="protocol" id="protocol" aria-labelledby="protocol-title">
+      <div class="section-heading"><div><p class="eyebrow">Developer proof</p><h2 id="protocol-title">Three headers. One paid response.</h2></div><a href="https://docs.x402.org" target="_blank" rel="noopener noreferrer">Read x402 docs</a></div>
+      <div class="protocol-grid">
+        <article><span>SERVER → CLIENT</span><h3>PAYMENT-REQUIRED</h3><p>A base64 x402 v2 challenge fixes the amount, asset, network, recipient, and timeout.</p></article>
+        <article><span>CLIENT → SERVER</span><h3>PAYMENT-SIGNATURE</h3><p>The browser submits an EIP-3009 authorization signed by the connected wallet.</p></article>
+        <article><span>SERVER → CLIENT</span><h3>PAYMENT-RESPONSE</h3><p>The server returns the settlement result with the paid weather payload.</p></article>
       </div>
-      <div class="settlement-card" id="tx-card">
-        <div class="header">
-          <span class="icon">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
-          </span>
-          <span class="title">ON-CHAIN SETTLEMENT</span>
-        </div>
-        <div class="body">
-          <div class="row"><span class="k">TX Hash</span><span class="v green"><a id="r-tx-link" target="_blank" rel="noopener"><span id="r-tx"></span></a></span></div>
-          <div class="row"><span class="k">From</span><span class="v" id="r-from"></span></div>
-          <div class="row"><span class="k">To</span><span class="v" id="r-to"></span></div>
-          <div class="row"><span class="k">Amount</span><span class="v" id="r-amt"></span></div>
-          <div class="row"><span class="k">Network</span><span class="v" id="r-net"></span></div>
-        </div>
-      </div>
-    </div>
-  </div>
+      <div class="code-block"><div><span>Challenge the endpoint</span><button type="button" data-copy="curl -i -X POST https://hoodgate.net/weather -H &quot;content-type: application/json&quot; -d '{&quot;city&quot;:&quot;Jakarta&quot;}'">Copy</button></div><pre><code>curl -i -X POST https://hoodgate.net/weather \\
+  -H "content-type: application/json" \\
+  -d '{"city":"Jakarta"}'
 
-  <!-- Demo terms -->
-  <div class="section-label">Demo terms</div>
-  <div class="pricing-row single">
-    <div class="pricing-card featured">
-      <div class="name">Robinhood Chain Testnet</div>
-      <div class="price">0.5 <span class="unit">MockUSDG / request</span></div>
-      <div class="desc">A real on-chain testnet settlement using a token with no monetary value.</div>
-      <ul class="feats">
-        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>Browser-wallet signature</li>
-        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>Facilitator-sponsored gas</li>
-        <li><span class="check"><svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></span>Verifiable explorer transaction</li>
-      </ul>
-      <a href="#demo" class="btn primary">Run the demo</a>
-    </div>
-  </div>
+HTTP/2 402
+payment-required: &lt;base64 x402 v2 challenge&gt;</code></pre></div>
+    </section>
 
-  <!-- Roadmap -->
-  <div class="section-label">Roadmap</div>
-  <div class="roadmap">
-    <div class="rm-item done">
-      <div class="rm-phase">Phase 1 · Shipped</div>
-      <div class="rm-title">HTTP 402 Payment Rail</div>
-      <div class="rm-desc">Full EIP-3009 flow on Robinhood Chain testnet. 402 challenge, sign, verify, settle on-chain, deliver data.</div>
-    </div>
-    <div class="rm-item active">
-      <div class="rm-phase">Phase 2 · In Progress</div>
-      <div class="rm-title">SDK + npm package</div>
-      <div class="rm-desc">Drop-in <code style="color:var(--green-500);font-family:'JetBrains Mono',monospace">hoodgate</code> middleware for Express, Fastify, and Hono. One line to gate any route.</div>
-    </div>
-    <div class="rm-item pending">
-      <div class="rm-phase">Phase 3 · Planned</div>
-      <div class="rm-title">Batch settlement + volume discounts</div>
-      <div class="rm-desc">Aggregate micro-payments, settle in bulk, pass savings to high-volume consumers at 0.3 USDG per call.</div>
-    </div>
-    <div class="rm-item pending">
-      <div class="rm-phase">Phase 4 · Planned</div>
-      <div class="rm-title">Mainnet + multi-token</div>
-      <div class="rm-desc">Production launch on Robinhood Chain mainnet with USDG, plus custom token support for self-hosted facilitators.</div>
-    </div>
-  </div>
+    <section class="trust" aria-labelledby="trust-title">
+      <p class="eyebrow">Why this is safe to inspect</p><h2 id="trust-title">Server-owned terms. Wallet-native consent.</h2>
+      <div class="trust-grid"><article><h3>Fixed authorization</h3><p>The signature covers one amount, one token, one recipient, one nonce, and a short expiry.</p></article><article><h3>Goods before charge</h3><p>Weather is fetched before settlement. If the provider fails, the authorization remains unused.</p></article><article><h3>Verifiable outcome</h3><p>Successful responses include the transaction hash, payer, recipient, amount, and network.</p></article></div>
+      <div class="contract-row"><div><span>MockUSDG</span><code>${asset}</code><button type="button" data-copy="${asset}">Copy</button></div><div><span>Facilitator payee</span><code>${payee}</code><button type="button" data-copy="${payee}">Copy</button></div></div>
+    </section>
 
-  <!-- FAQ -->
-  <div class="section-label">FAQ</div>
-  <div class="faq">
-    <div class="faq-item">
-      <button class="q" type="button" aria-expanded="true" onclick="toggleFaq(this)">What is HTTP 402?<span class="chev"><svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></span></button>
-      <div class="a"><p>402 Payment Required is a reserved HTTP status code from the original spec, unused for decades. x402 revives it: the server replies 402 with payment terms, the client pays, and retries. hoodgate implements this on Robinhood Chain.</p></div>
-    </div>
-    <div class="faq-item">
-      <button class="q" type="button" aria-expanded="false" onclick="toggleFaq(this)">Do my users need ETH for gas?<span class="chev"><svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></span></button>
-      <div class="a"><p>No. Users sign an EIP-3009 authorization off-chain — a gasless signature. The facilitator submits the transaction and pays gas. Users only need USDG.</p></div>
-    </div>
-    <div class="faq-item">
-      <button class="q" type="button" aria-expanded="false" onclick="toggleFaq(this)">Is this custodial?<span class="chev"><svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></span></button>
-      <div class="a"><p>No. The EIP-3009 signature authorizes exactly one transfer of a fixed amount to a fixed recipient. hoodgate never holds user funds and cannot move more than authorized.</p></div>
-    </div>
-    <div class="faq-item">
-      <button class="q" type="button" aria-expanded="false" onclick="toggleFaq(this)">Can I self-host the facilitator?<span class="chev"><svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></span></button>
-      <div class="a"><p>Yes. The facilitator is open source. Run your own, point hoodgate at it, and use any EIP-3009 token you like. No dependency on our infrastructure.</p></div>
-    </div>
-  </div>
+    <section class="faq" aria-labelledby="faq-title"><p class="eyebrow">Questions</p><h2 id="faq-title">Before you sign</h2>
+      <details open><summary>Do I need real money?</summary><p>No. MockUSDG and Robinhood testnet ETH have no monetary value. This demo never asks for mainnet funds.</p></details>
+      <details><summary>Why does minting need test ETH?</summary><p>Minting prepares your test wallet through an ordinary on-chain transaction. Once funded, the actual x402 payment only needs an off-chain signature; the facilitator pays its gas.</p></details>
+      <details><summary>Can hoodgate move other funds?</summary><p>No. The EIP-3009 authorization binds the exact amount, token, recipient, validity window, and nonce displayed before signing.</p></details>
+      <details><summary>What happens when a service fails?</summary><p>The resource server fetches weather before settlement. An upstream failure does not consume the authorization or charge the wallet.</p></details>
+    </section>
+  </main>
 
-  <!-- Trusted by -->
-  <div class="trusted-by">
-    <div class="label">Built On</div>
-    <div class="logos">
-      <div class="logo-item" style="font-family:'Inter',sans-serif;font-size:.85rem;font-weight:700;color:var(--gray-400);letter-spacing:-.3px">x402</div>
-      <div class="logo-item" style="font-family:'Inter',sans-serif;font-size:.85rem;font-weight:700;color:var(--gray-400);letter-spacing:-.3px">Robinhood Chain</div>
-      <div class="logo-item" style="font-family:'Inter',sans-serif;font-size:.85rem;font-weight:700;color:var(--gray-400);letter-spacing:-.3px">EIP-3009</div>
-      <div class="logo-item" style="font-family:'Inter',sans-serif;font-size:.85rem;font-weight:700;color:var(--gray-400);letter-spacing:-.3px">EIP-712</div>
-      <div class="logo-item" style="font-family:'Inter',sans-serif;font-size:.85rem;font-weight:700;color:var(--gray-400);letter-spacing:-.3px">USDG</div>
-    </div>
-  </div>
+  <footer><div><a class="brand" href="/"><span class="brand-mark" aria-hidden="true">H</span><span>hoodgate</span></a><p>Public x402 v2 testnet demo on Robinhood Chain.</p></div><nav aria-label="Footer links"><a href="https://github.com/peaceofheaven777/x402" target="_blank" rel="noopener noreferrer">Source</a><a href="https://docs.x402.org" target="_blank" rel="noopener noreferrer">x402 docs</a><a href="https://docs.robinhood.com/chain/" target="_blank" rel="noopener noreferrer">Chain docs</a><a href="https://eips.ethereum.org/EIPS/eip-3009" target="_blank" rel="noopener noreferrer">EIP-3009</a></nav></footer>
+  <script src="/client.js?v=20260720-1" defer></script>
+</body>
+</html>`;
+}
 
-</main>
-
-<!-- Footer -->
-<footer>
-  <div class="inner">
-    <div class="col">
-      <div class="brand"><div class="icon"><svg viewBox="0 0 32 32" fill="none"><path d="M10 30C10 30 28 18 30 6C30 6 28 2 26 2C24 2 22 4 18 10C14 16 8 24 6 28C4 30 6 32 8 30C8 30 9 30 10 30Z" fill="currentColor"/><path d="M26 2L12 20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M14 14L20 8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M10 22L16 16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M18 6L22 10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></div>hoodgate</div>
-      <div class="about">A public x402 v2 testnet demo for Robinhood Chain. Sign MockUSDG via EIP-3009, settle on-chain, and inspect the result.</div>
-    </div>
-    <div class="col">
-      <h2>Protocol</h2>
-      <a href="https://x402.org" target="_blank">x402</a>
-      <a href="https://docs.x402.org" target="_blank">Documentation</a>
-      <a href="https://eips.ethereum.org/EIPS/eip-3009" target="_blank">EIP-3009</a>
-      <a href="https://eips.ethereum.org/EIPS/eip-712" target="_blank">EIP-712</a>
-    </div>
-    <div class="col">
-      <h2>Network</h2>
-      <a href="https://robinhood.com/chain" target="_blank">Robinhood Chain</a>
-      <a href="https://explorer.testnet.chain.robinhood.com" target="_blank">Testnet Explorer</a>
-      <a href="https://robinhoodchain.blockscout.com" target="_blank">Mainnet Explorer</a>
-      <a href="https://docs.robinhood.com/chain/" target="_blank">RH Docs</a>
-    </div>
-    <div class="col">
-      <h2>Resources</h2>
-      <a href="https://github.com/peaceofheaven777/x402" target="_blank" rel="noopener">Source Code</a>
-      <a href="https://github.com/x402-foundation" target="_blank" rel="noopener">x402 Foundation</a>
-      <a href="https://github.com/nousresearch/hermes" target="_blank" rel="noopener">Hermes Agent</a>
-    </div>
-  </div>
-  <div class="bottom"><strong>hoodgate</strong> · Public testnet demo · Built with the <strong>x402 v2</strong> protocol</div>
-</footer>
-
-  <script>
-    // Copy contract address
-    function copyAddr(el, addr){
-      navigator.clipboard.writeText(addr).then(()=>{
-        el.classList.add('copied');
-        const orig = el.innerHTML;
-        el.innerHTML = '<svg viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>';
-        setTimeout(()=>{el.classList.remove('copied');el.innerHTML=orig},1600);
-      });
-    }
-
-    function toggleFaq(button){
-      const item = button.parentElement;
-      const isOpen = item.classList.toggle('open');
-      button.setAttribute('aria-expanded', String(isOpen));
-    }
-
-    // Open the first FAQ item without fabricating runtime activity.
-    document.querySelector('.faq-item')?.classList.add('open');
-  </script>
-  <script src="/client.js"></script>
-
-  </body>
-  </html>`);
+app.get("/", (_req, res) => {
+  res.setHeader("Cache-Control", "no-cache, must-revalidate");
+  res.type("html").send(pageHtml());
 });
 
-// ── Client JS ────────────────────────────────────────────────
-import path from "path";
-app.use("/", express.static(path.join(process.cwd(), "dist")));
+app.get("/health", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ status: "ok" });
+});
 
-// ── Health ─────────────────────────────────────────────────
-app.get("/health", (_req, res) => res.json({ status: "ok" }));
+app.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
+  if (error instanceof SyntaxError && "body" in error) {
+    return res.status(400).json({ x402Version: 2, error: "malformed JSON body" });
+  }
+  return next(error);
+});
 
-app.listen(PORT, HOST, () => console.log(`Weather API + UI on ${HOST}:${PORT}`));
+if (process.env.NODE_ENV !== "test") {
+  app.listen(PORT, HOST, () => console.log(`hoodgate demo listening on ${HOST}:${PORT}`));
+}
+
+export { app, normalizeCity, paymentRequired, paymentRequirements };
 export default app;
