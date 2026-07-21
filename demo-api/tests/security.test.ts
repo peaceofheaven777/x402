@@ -23,7 +23,8 @@ describe("browser wallet security", () => {
   it("validates every fixed payment term before requesting a signature", () => {
     assert.match(browser, /requirements\.scheme === "exact"/);
     assert.match(browser, /requirements\.network === NETWORK/);
-    assert.match(browser, /requirements\.amount === PRICE_ATOMIC\.toString\(\)/);
+    assert.match(browser, /requirements\.amount === expectedAmount/);
+    assert.match(browser, /const expectedAmount = TIER_ATOMIC\[tier\]/);
     assert.match(browser, /getAddress\(requirements\.asset\) === USDG/);
     assert.match(browser, /getAddress\(requirements\.payTo\) === PAYEE/);
     assert.match(browser, /DOMAIN_SEPARATOR/);
@@ -33,6 +34,12 @@ describe("browser wallet security", () => {
     assert.match(browser, /functionName: "mint"/);
     assert.match(browser, /payment-response/);
     assert.match(browser, /extensions: \{\}/);
+  });
+
+  it("gates wallet balance using the currently selected report tier", () => {
+    assert.doesNotMatch(browser, /let PRICE_ATOMIC/);
+    assert.match(browser, /selectedTierAmount\(\)/);
+    assert.match(browser, /addEventListener\("change",/);
   });
 });
 
@@ -61,9 +68,9 @@ describe("server-owned payment requirements", () => {
   });
 
   it("keeps v2 resource metadata out of accepts entries", () => {
-    const requirementsBody = server.slice(server.indexOf("function paymentRequirements"), server.indexOf("function paymentRequired"));
+    const requirementsBody = server.slice(0, server.indexOf("function paymentRequired"));
     assert.doesNotMatch(requirementsBody, /resource:|description:|mimeType:/);
-    assert.match(server, /serviceName: "hoodgate weather demo"/);
+    assert.match(server, /serviceName: "hoodgate stock intelligence"/);
   });
 });
 
@@ -85,7 +92,8 @@ describe("web security and accessibility", () => {
   });
 
   it("has labeled forms and live status regions", () => {
-    assert.match(server, /<label for="city">/);
+    assert.match(server, /<label for="ticker">/);
+    assert.match(server, /<label for="tier">/);
     assert.match(server, /role="status" aria-live="polite"/);
     assert.match(server, /role="log" aria-live="polite"/);
     assert.match(server, /class="skip-link"/);

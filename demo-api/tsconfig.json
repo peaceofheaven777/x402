@@ -7,7 +7,19 @@
     "strict": true,
     "outDir": "dist",
     "skipLibCheck": true,
-    "lib": ["ES2022", "DOM", "DOM.Iterable"]
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ]
   },
-  "include": ["server.ts", "browser.ts", "client.ts", "payment-policy.ts", "tests/**/*.ts"]
+  "include": [
+    "server.ts",
+    "browser.ts",
+    "payment-policy.ts",
+    "markets.ts",
+    "stock-analysis.ts",
+    "providers/**/*.ts",
+    "tests/**/*.ts"
+  ]
 }

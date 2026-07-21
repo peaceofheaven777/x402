@@ -227,7 +227,7 @@ elif [[ "${FACILITATOR_PRIVATE_KEY:-$DUMMY_FAC_KEY}" == "$DUMMY_FAC_KEY" ]]; the
   echo "   settle path. Wire-level v2 conformance is already validated by"
   echo "   steps 3–6 above; the on-chain leg is a separate integration gate.)"
 else
-  ( cd "$FACILITATOR_DIR" && RESOURCE="http://127.0.0.1:$DEMO_PORT/weather" node e2e_v2_conform.mjs )
+  ( cd "$FACILITATOR_DIR" && RESOURCE="http://127.0.0.1:$DEMO_PORT/api/v1/intelligence" node e2e_v2_conform.mjs )
   ok "on-chain E2E conformance passed"
 fi
 

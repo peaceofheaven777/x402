@@ -86,17 +86,17 @@ check_http_surface() {
   test -s "$verify_dir/$label.site.css"
 
   code="$(curl -sS -o "$verify_dir/$label.challenge.json" -D "$verify_dir/$label.challenge.headers" -w '%{http_code}' \
-    --max-time 15 -X POST "$base/weather" -H 'Content-Type: application/json' --data '{"city":"Jakarta"}')"
+    --max-time 15 -X POST "$base/api/v1/intelligence" -H 'Content-Type: application/json' --data '{"ticker":"NVDA","tier":"analysis"}')"
   [[ "$code" == "402" ]]
   grep -qi '^payment-required:' "$verify_dir/$label.challenge.headers"
 
   code="$(curl -sS -o "$verify_dir/$label.method.json" -D "$verify_dir/$label.method.headers" -w '%{http_code}' \
-    --max-time 15 "$base/weather")"
+    --max-time 15 "$base/api/v1/intelligence")"
   [[ "$code" == "405" ]]
   grep -qi '^allow: POST' "$verify_dir/$label.method.headers"
 
   code="$(curl -sS -o "$verify_dir/$label.malformed.json" -w '%{http_code}' --max-time 15 \
-    -X POST "$base/weather" -H 'Content-Type: application/json' --data '{')"
+    -X POST "$base/api/v1/intelligence" -H 'Content-Type: application/json' --data '{')"
   [[ "$code" == "400" ]]
 }
 
